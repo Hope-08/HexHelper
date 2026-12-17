@@ -1,0 +1,22 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Frontend / Node / Tauri
+node_modules/
+dist/
+apps/overlay/dist/
+apps/overlay/src-tauri/target/
+
+# Local runtime data & secrets (never commit API keys or personal calibration)
+data/cache/
+data/models/
+config.local.json
+.env
+.env.*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

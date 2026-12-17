@@ -1,0 +1,15 @@
+[package]
+name = "hex-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hex-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hexhelper-core = { path = "../../crates/core" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

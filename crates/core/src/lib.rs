@@ -1,0 +1,21 @@
+pub mod data;
+pub mod llm;
+pub mod ranker;
+
+#[cfg(test)]
+mod test_support;
+
+pub use data::{
+    fetch_bundle, load_bundle, sync_and_save, AugmentInfo, AugmentStat, BundleMeta, CoreBuild,
+    DataError, HeroInfo, KnowledgeBundle, SyncSource, DEFAULT_CACHE_PATH,
+};
+pub use llm::{
+    build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
+    AdvicePickedAugment, AdviceRequest, AdviceResponse, AppConfig, LlmAdvisor, LlmClient,
+    LlmError, Protocol,
+};
+pub use ranker::{
+    name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero,
+    wilson_95, wilson_lower_bound, CandidateScore, RankerError, ResolvedAugment, ResolvedHero,
+    Tag,
+};

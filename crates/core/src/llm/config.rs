@@ -1,0 +1,188 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout_ms() -> u64 {
+    4000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    #[serde(rename = "openai_chat")]
+    OpenAiChat,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "gemini")]
+    Gemini,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
+impl Protocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Protocol::OpenAiChat => "openai_chat",
+            Protocol::OpenAiResponses => "openai_responses",
+            Protocol::Anthropic => "anthropic",
+            Protocol::Gemini => "gemini",
+            Protocol::Ollama => "ollama",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AppConfig {
+    pub llm: LlmConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LlmConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub active_profile: String,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub profiles: HashMap<String, LlmProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LlmProfile {
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    pub model: String,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLlmProfile {
+    pub name: String,
+    pub profile: LlmProfile,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("读取配置失败 ({path}): {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("配置 JSON 解析失败: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("active_profile '{0}' 不存在于 profiles 中")]
+    ProfileNotFound(String),
+}
+
+impl AppConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_str(&text)
+    }
+
+    pub fn from_str(text: &str) -> Result<Self, ConfigError> {
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+impl LlmConfig {
+    pub fn resolve(&self) -> Result<ResolvedLlmProfile, ConfigError> {
+        let profile = self
+            .profiles
+            .get(&self.active_profile)
+            .cloned()
+            .ok_or_else(|| ConfigError::ProfileNotFound(self.active_profile.clone()))?;
+        let timeout_ms = profile.timeout_ms.unwrap_or(self.timeout_ms).max(1);
+        Ok(ResolvedLlmProfile {
+            name: self.active_profile.clone(),
+            profile,
+            timeout_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_spec_example_config() {
+        let config_text = include_str!("../../../../config.example.json");
+        let config = AppConfig::from_str(config_text).expect("example config parses");
+        assert!(config.llm.enabled);
+        assert_eq!(config.llm.active_profile, "default");
+        assert_eq!(config.llm.timeout_ms, 4000);
+        assert_eq!(config.llm.profiles.len(), 5);
+        assert_eq!(
+            config.llm.profiles["default"].protocol,
+            Protocol::OpenAiChat
+        );
+        assert_eq!(
+            config.llm.profiles["openai_responses_example"].protocol,
+            Protocol::OpenAiResponses
+        );
+        assert_eq!(
+            config.llm.profiles["anthropic_example"].protocol,
+            Protocol::Anthropic
+        );
+        assert_eq!(config.llm.profiles["gemini_example"].protocol, Protocol::Gemini);
+        assert_eq!(config.llm.profiles["ollama_local"].protocol, Protocol::Ollama);
+    }
+
+    #[test]
+    fn profile_timeout_overrides_global_timeout() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "custom",
+                "timeout_ms": 4000,
+                "profiles": {
+                    "custom": {
+                        "protocol": "openai_responses",
+                        "base_url": "http://127.0.0.1:1/v1",
+                        "api_key": "k",
+                        "model": "m",
+                        "timeout_ms": 900
+                    }
+                }
+            }
+        }"#;
+        let config = AppConfig::from_str(text).unwrap();
+        let resolved = config.llm.resolve().unwrap();
+        assert_eq!(resolved.timeout_ms, 900);
+    }
+
+    #[test]
+    fn missing_active_profile_is_reported() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "missing",
+                "timeout_ms": 4000,
+                "profiles": {}
+            }
+        }"#;
+        let config = AppConfig::from_str(text).unwrap();
+        assert!(matches!(
+            config.llm.resolve(),
+            Err(ConfigError::ProfileNotFound(_))
+        ));
+    }
+}
