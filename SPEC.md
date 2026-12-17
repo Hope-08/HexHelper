@@ -43,7 +43,10 @@ HexHelper/
 │   └── capture/                # Windows DPI感知 + DXGI 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
 ├── apps/
 │   ├── cli/                    # 开发机测试与数据同步 CLI（无需开 LOL 即可全链路验证）
-│   └── overlay/                # Tauri v2 透明置顶鼠标穿透悬浮窗 + 全局热键 + 5秒红框校准
+│   └── overlay/                # Tauri v2 海克斯战术 HUD 悬浮窗 + 全局热键 + 5秒红框校准 + 5协议设置
+├── scripts/
+│   ├── generate-icons.mjs      # 生成 Tauri 应用图标资源
+│   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（排除 config.local.json）
 ├── fixtures/                   # 开发机离线回放样本（多分辨率截图 + allgamedata.json）
 └── data/                       # 运行时便携数据目录（与 exe 同级）
 ```
@@ -179,9 +182,9 @@ HexHelper/
   3. `capture` 实现 PerMonitorV2 DPI 感知、中心锚点归一化裁剪与 ONNX OCR 识别链路，开发机通过离线合成/实拍多分辨率图片（1080p / 1440p / 21:9）验证裁剪坐标与匹配正确。
 
 ### M3：Tauri v2 绿色便携悬浮窗 + 5 秒红框校准
-- **范围**：`apps/overlay`
+- **范围**：`apps/overlay`、`scripts/`（及 `crates/core` 热键/建议请求复用、`crates/capture` OCR 下载抽取）
 - **验收标准**：
-  1. 支持无边框透明、置顶、鼠标穿透切换与全局热键触发；遵循“0.1s 先出极速层 + 异步刷新聪明层”。
-  2. 内置红框校准模式，可拖动/缩放并保存到 `data/layout_{W}x{H}.json`。
-  3. 支持界面切换 5 种模型协议与填入 `base_url / api_key / model`，配置保存在便携目录。
-  4. `cargo check` 与前端构建、`tauri build`（或无签名便携构建）全部通过。
+  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键（默认 `F8` 识卡 / `F9` 穿透 / `F10` 显隐）；遵循“极速层先出 + 异步刷新聪明层”，采用海克斯科技战术 HUD（稀有度光柱、Tier 阶梯徽章、胜率能量条、一体式军师裁决卡、一键标记已选海克斯）。
+  2. 内置离线回放演练与红框校准模式，可拖动/缩放 3 个红框、即时试跑 OCR 并保存到 `data/layout_{W}x{H}.json`。
+  3. 支持界面切换 5 种模型协议与填入 `base_url / api_key / model / max_tokens / reasoning_effort`，提供连通测试、一键同步数据与下载 OCR 模型；配置按 `config.local.json > config.json > config.example.json` 读取且绝不修改 `config.example.json`。
+  4. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。

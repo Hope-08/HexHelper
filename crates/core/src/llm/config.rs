@@ -15,6 +15,38 @@ fn default_max_tokens() -> u32 {
     2048
 }
 
+fn default_hotkey_analyze() -> String {
+    "F8".to_string()
+}
+
+fn default_hotkey_click_through() -> String {
+    "F9".to_string()
+}
+
+fn default_hotkey_visibility() -> String {
+    "F10".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyConfig {
+    #[serde(default = "default_hotkey_analyze")]
+    pub trigger_analyze: String,
+    #[serde(default = "default_hotkey_click_through")]
+    pub toggle_click_through: String,
+    #[serde(default = "default_hotkey_visibility")]
+    pub toggle_visibility: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            trigger_analyze: default_hotkey_analyze(),
+            toggle_click_through: default_hotkey_click_through(),
+            toggle_visibility: default_hotkey_visibility(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -64,6 +96,8 @@ impl Protocol {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

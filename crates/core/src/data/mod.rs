@@ -484,13 +484,19 @@ fn write_bundle_atomic(bundle: &KnowledgeBundle, output_path: &Path) -> Result<(
         path: tmp_path.display().to_string(),
         source,
     })?;
-    if let Err(source) = std::fs::rename(&tmp_path, output_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(DataError::Io {
+    if output_path.exists() {
+        std::fs::remove_file(output_path).map_err(|source| DataError::Io {
             path: output_path.display().to_string(),
             source,
-        });
+        })?;
     }
+    std::fs::rename(&tmp_path, output_path).map_err(|source| {
+        let _ = std::fs::remove_file(&tmp_path);
+        DataError::Io {
+            path: output_path.display().to_string(),
+            source,
+        }
+    })?;
     Ok(())
 }
 

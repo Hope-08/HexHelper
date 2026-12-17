@@ -4,7 +4,8 @@ pub mod prompt;
 
 pub use client::LlmClient;
 pub use config::{
-    AppConfig, ConfigError, LlmConfig, LlmProfile, Protocol, ReasoningEffort, ResolvedLlmProfile,
+    AppConfig, ConfigError, HotkeyConfig, LlmConfig, LlmProfile, Protocol, ReasoningEffort,
+    ResolvedLlmProfile,
 };
 pub use prompt::{
     build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,

@@ -8,9 +8,11 @@ fontdue = "0.9"
 hexhelper-core = { path = "../core" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ort = "2.0.0-rc.15"
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 xcap = { version = "0.10", default-features = false, features = ["wgc"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

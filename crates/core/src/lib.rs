@@ -1,3 +1,4 @@
+pub mod advice;
 pub mod data;
 pub mod llm;
 pub mod ranker;
@@ -9,10 +10,12 @@ pub use data::{
     fetch_bundle, load_bundle, sync_and_save, AugmentInfo, AugmentStat, BundleMeta, CoreBuild,
     DataError, HeroInfo, KnowledgeBundle, SyncSource, DEFAULT_CACHE_PATH,
 };
+pub use advice::{build_advice_request, resolve_hero_display};
 pub use llm::{
     build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
-    AdvicePickedAugment, AdviceRequest, AdviceResponse, AppConfig, LlmAdvisor, LlmClient,
-    LlmError, Protocol, ReasoningEffort,
+    AdvicePickedAugment, AdviceRequest, AdviceResponse, AppConfig, ConfigError, HotkeyConfig,
+    LlmAdvisor, LlmClient, LlmConfig, LlmError, LlmProfile, Protocol, ReasoningEffort,
+    ResolvedLlmProfile,
 };
 pub use ranker::{
     name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero,

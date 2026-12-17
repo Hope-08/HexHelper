@@ -1,0 +1,30 @@
+[package]
+name = "hex-overlay"
+version.workspace = true
+edition.workspace = true
+description = "HexHelper 海克斯大乱斗绿色便携悬浮窗"
+
+[lib]
+name = "hex_overlay_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "hex-overlay"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.23"
+hexhelper-capture = { path = "../../../crates/capture" }
+hexhelper-core = { path = "../../../crates/core" }
+hexhelper-lol-api = { path = "../../../crates/lol-api" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+tauri-plugin-global-shortcut = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

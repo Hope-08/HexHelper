@@ -7,6 +7,7 @@ node_modules/
 dist/
 apps/overlay/dist/
 apps/overlay/src-tauri/target/
+apps/overlay/src-tauri/gen/
 
 # Local runtime data & secrets (never commit API keys or personal calibration)
 data/cache/

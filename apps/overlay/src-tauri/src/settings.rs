@@ -1,0 +1,355 @@
+use std::collections::{HashMap, HashSet};
+
+use hexhelper_core::{
+    AppConfig, HotkeyConfig, LlmConfig, LlmProfile, Protocol, ReasoningEffort,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::portable::{mask_api_key, LoadedConfig};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileView {
+    pub name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    pub api_key_masked: String,
+    pub has_api_key: bool,
+    pub model: String,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileTemplate {
+    pub suggested_name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    pub model: String,
+    pub max_tokens: u32,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SettingsView {
+    pub config_path: Option<String>,
+    pub config_source: String,
+    pub save_path: String,
+    pub enabled: bool,
+    pub active_profile: String,
+    pub timeout_ms: u64,
+    pub profiles: Vec<ProfileView>,
+    pub templates: Vec<ProfileTemplate>,
+    pub hotkeys: HotkeyConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProfileInput {
+    pub name: String,
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: Option<bool>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveSettingsRequest {
+    pub enabled: bool,
+    pub active_profile: String,
+    pub timeout_ms: u64,
+    pub profiles: Vec<ProfileInput>,
+    pub hotkeys: HotkeyConfig,
+}
+
+pub fn protocol_templates() -> Vec<ProfileTemplate> {
+    let example = AppConfig::from_str(crate::portable::EMBEDDED_CONFIG_EXAMPLE)
+        .expect("config.example.json 必须包含合法的 LLM 配置");
+    let order = [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::Anthropic,
+        Protocol::Gemini,
+        Protocol::Ollama,
+    ];
+    order
+        .iter()
+        .filter_map(|protocol| {
+            example
+                .llm
+                .profiles
+                .iter()
+                .find(|(_, profile)| profile.protocol == *protocol)
+                .map(|(name, profile)| ProfileTemplate {
+                    suggested_name: name.clone(),
+                    protocol: profile.protocol,
+                    base_url: profile.base_url.clone(),
+                    model: profile.model.clone(),
+                    max_tokens: profile.max_tokens,
+                    reasoning_effort: profile.reasoning_effort,
+                })
+        })
+        .collect()
+}
+
+pub fn build_settings_view(loaded: &LoadedConfig) -> SettingsView {
+    let mut profiles: Vec<ProfileView> = loaded
+        .config
+        .llm
+        .profiles
+        .iter()
+        .map(|(name, profile)| ProfileView {
+            name: name.clone(),
+            protocol: profile.protocol,
+            base_url: profile.base_url.clone(),
+            api_key_masked: mask_api_key(&profile.api_key),
+            has_api_key: !profile.api_key.trim().is_empty(),
+            model: profile.model.clone(),
+            max_tokens: profile.max_tokens,
+            reasoning_effort: profile.reasoning_effort,
+            timeout_ms: profile.timeout_ms,
+        })
+        .collect();
+    profiles.sort_by(|left, right| left.name.cmp(&right.name));
+
+    SettingsView {
+        config_path: loaded.path.as_ref().map(|path| path.display().to_string()),
+        config_source: loaded.source.clone(),
+        save_path: loaded.save_path.display().to_string(),
+        enabled: loaded.config.llm.enabled,
+        active_profile: loaded.config.llm.active_profile.clone(),
+        timeout_ms: loaded.config.llm.timeout_ms,
+        profiles,
+        templates: protocol_templates(),
+        hotkeys: loaded.config.hotkeys.clone(),
+    }
+}
+
+pub fn apply_settings(
+    loaded: &LoadedConfig,
+    request: &SaveSettingsRequest,
+) -> Result<AppConfig, String> {
+    if request.timeout_ms == 0 {
+        return Err("全局 timeout_ms 必须大于 0".to_string());
+    }
+    if request.profiles.is_empty() {
+        return Err("至少需要保留一个 LLM 配置".to_string());
+    }
+    let existing = &loaded.config.llm.profiles;
+    let mut profiles = HashMap::new();
+    let mut seen = HashSet::new();
+
+    for input in &request.profiles {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err("配置名称不能为空".to_string());
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("配置名称重复: {name}"));
+        }
+        let model = input.model.trim();
+        if model.is_empty() {
+            return Err(format!("配置 {name} 缺少 model"));
+        }
+        let max_tokens = input.max_tokens.unwrap_or(2048);
+        if max_tokens == 0 {
+            return Err(format!("配置 {name} 的 max_tokens 必须大于 0"));
+        }
+        if input.timeout_ms == Some(0) {
+            return Err(format!("配置 {name} 的 timeout_ms 必须大于 0"));
+        }
+        let previous = existing.get(name);
+        let api_key = if input.clear_api_key.unwrap_or(false) {
+            String::new()
+        } else if let Some(key) = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            key.to_string()
+        } else {
+            previous.map(|profile| profile.api_key.clone()).unwrap_or_default()
+        };
+        profiles.insert(
+            name.to_string(),
+            LlmProfile {
+                protocol: input.protocol,
+                base_url: input.base_url.trim().to_string(),
+                api_key,
+                model: model.to_string(),
+                max_tokens,
+                reasoning_effort: input.reasoning_effort,
+                extra_headers: previous
+                    .map(|profile| profile.extra_headers.clone())
+                    .unwrap_or_default(),
+                timeout_ms: input.timeout_ms,
+            },
+        );
+    }
+
+    let active_profile = request.active_profile.trim().to_string();
+    if !profiles.contains_key(&active_profile) {
+        return Err(format!("active_profile '{active_profile}' 不在配置列表中"));
+    }
+    let hotkeys = HotkeyConfig {
+        trigger_analyze: request.hotkeys.trigger_analyze.trim().to_string(),
+        toggle_click_through: request.hotkeys.toggle_click_through.trim().to_string(),
+        toggle_visibility: request.hotkeys.toggle_visibility.trim().to_string(),
+    };
+    if hotkeys.trigger_analyze.is_empty()
+        || hotkeys.toggle_click_through.is_empty()
+        || hotkeys.toggle_visibility.is_empty()
+    {
+        return Err("全局热键不能为空".to_string());
+    }
+
+    Ok(AppConfig {
+        llm: LlmConfig {
+            enabled: request.enabled,
+            active_profile,
+            timeout_ms: request.timeout_ms,
+            profiles,
+        },
+        hotkeys,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portable::EMBEDDED_CONFIG_EXAMPLE;
+
+    fn loaded_from(text: &str) -> LoadedConfig {
+        LoadedConfig {
+            config: AppConfig::from_str(text).unwrap(),
+            path: None,
+            source: "test".to_string(),
+            save_path: std::path::PathBuf::from("config.json"),
+        }
+    }
+
+    #[test]
+    fn exposes_all_five_protocol_templates_and_masks_keys_in_view() {
+        let loaded = loaded_from(EMBEDDED_CONFIG_EXAMPLE);
+        let view = build_settings_view(&loaded);
+        assert_eq!(view.templates.len(), 5);
+        for protocol in [
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+            Protocol::Anthropic,
+            Protocol::Gemini,
+            Protocol::Ollama,
+        ] {
+            assert!(
+                view.templates.iter().any(|template| template.protocol == protocol),
+                "缺少协议模板 {:?}",
+                protocol
+            );
+        }
+        assert_eq!(view.profiles.len(), 5);
+        assert!(view.profiles.iter().all(|profile| !profile.has_api_key));
+        assert!(view
+            .profiles
+            .iter()
+            .all(|profile| profile.api_key_masked == "未配置"));
+    }
+
+    #[test]
+    fn apply_settings_preserves_masked_keys_updates_clear_and_keeps_extra_headers() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "p1",
+                "timeout_ms": 4000,
+                "profiles": {
+                    "p1": {
+                        "protocol": "openai_chat",
+                        "base_url": "http://127.0.0.1:1/v1",
+                        "api_key": "old-secret-key",
+                        "model": "m1",
+                        "max_tokens": 2048,
+                        "extra_headers": {"X-Test": "keep"}
+                    },
+                    "p2": {
+                        "protocol": "ollama",
+                        "base_url": "http://127.0.0.1:11434",
+                        "api_key": "remove-me",
+                        "model": "qwen"
+                    }
+                }
+            }
+        }"#;
+        let loaded = loaded_from(text);
+        let request = SaveSettingsRequest {
+            enabled: true,
+            active_profile: "p1".to_string(),
+            timeout_ms: 6000,
+            profiles: vec![
+                ProfileInput {
+                    name: "p1".to_string(),
+                    protocol: Protocol::OpenAiChat,
+                    base_url: " https://api.example.com/v1 ".to_string(),
+                    api_key: None,
+                    clear_api_key: None,
+                    model: " m2 ".to_string(),
+                    max_tokens: Some(4096),
+                    reasoning_effort: Some(ReasoningEffort::Low),
+                    timeout_ms: Some(3000),
+                },
+                ProfileInput {
+                    name: "p2".to_string(),
+                    protocol: Protocol::Ollama,
+                    base_url: "http://127.0.0.1:11434".to_string(),
+                    api_key: None,
+                    clear_api_key: Some(true),
+                    model: "qwen2.5".to_string(),
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    timeout_ms: None,
+                },
+            ],
+            hotkeys: HotkeyConfig {
+                trigger_analyze: " F8 ".to_string(),
+                toggle_click_through: "F9".to_string(),
+                toggle_visibility: "F10".to_string(),
+            },
+        };
+        let config = apply_settings(&loaded, &request).unwrap();
+        let p1 = &config.llm.profiles["p1"];
+        assert_eq!(p1.api_key, "old-secret-key");
+        assert_eq!(p1.model, "m2");
+        assert_eq!(p1.base_url, "https://api.example.com/v1");
+        assert_eq!(p1.max_tokens, 4096);
+        assert_eq!(p1.timeout_ms, Some(3000));
+        assert_eq!(p1.extra_headers.get("X-Test").map(String::as_str), Some("keep"));
+        assert_eq!(config.llm.timeout_ms, 6000);
+        assert_eq!(config.hotkeys.trigger_analyze, "F8");
+        let p2 = &config.llm.profiles["p2"];
+        assert_eq!(p2.api_key, "");
+        assert_eq!(p2.max_tokens, 2048);
+
+        let mut update_key = request.clone();
+        update_key.profiles[0].api_key = Some(" new-secret ".to_string());
+        let updated = apply_settings(&loaded, &update_key).unwrap();
+        assert_eq!(updated.llm.profiles["p1"].api_key, "new-secret");
+
+        let mut duplicate = request.clone();
+        duplicate.profiles.push(request.profiles[0].clone());
+        assert!(apply_settings(&loaded, &duplicate).is_err());
+
+        let mut missing_active = request;
+        missing_active.active_profile = "missing".to_string();
+        assert!(apply_settings(&loaded, &missing_active).is_err());
+    }
+}

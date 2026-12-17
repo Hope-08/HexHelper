@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/lol-api", "crates/capture", "apps/cli"]
+members = [
+    "crates/core",
+    "crates/lol-api",
+    "crates/capture",
+    "apps/cli",
+    "apps/overlay/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"
