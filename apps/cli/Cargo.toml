@@ -9,7 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+hexhelper-capture = { path = "../../crates/capture" }
 hexhelper-core = { path = "../../crates/core" }
+hexhelper-lol-api = { path = "../../crates/lol-api" }
+reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

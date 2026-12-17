@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ReasoningEffort as GenaiReasoningEffort};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::{Headers, ModelIden, ServiceTarget};
 
-use super::config::{AppConfig, LlmProfile, Protocol};
+use super::config::{AppConfig, LlmProfile, Protocol, ReasoningEffort};
 use super::prompt::{build_prompt, parse_advice_json, AdviceRequest, AdviceResponse};
 use super::{LlmAdvisor, LlmError};
 
@@ -159,7 +159,10 @@ impl LlmClient {
 
         let mut options = ChatOptions::default()
             .with_temperature(0.2)
-            .with_max_tokens(800);
+            .with_max_tokens(self.profile.max_tokens);
+        if let Some(effort) = self.profile.reasoning_effort {
+            options = options.with_reasoning_effort(to_genai_reasoning_effort(effort));
+        }
         if !extra_headers.is_empty() {
             options = options.with_extra_headers(Headers::from(extra_headers));
         }
@@ -184,11 +187,15 @@ impl LlmClient {
         user: &str,
     ) -> Result<String, LlmError> {
         let url = self.normalized_base_url();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.profile.model,
             "instructions": system,
             "input": user,
+            "max_output_tokens": self.profile.max_tokens,
         });
+        if let Some(effort) = self.profile.reasoning_effort {
+            body["reasoning"] = serde_json::json!({ "effort": effort.as_str() });
+        }
 
         let mut request = self
             .http
@@ -217,6 +224,15 @@ impl LlmClient {
         }
 
         extract_openai_responses_text(&text)
+    }
+}
+
+fn to_genai_reasoning_effort(effort: ReasoningEffort) -> GenaiReasoningEffort {
+    match effort {
+        ReasoningEffort::None => GenaiReasoningEffort::Zero,
+        ReasoningEffort::Low => GenaiReasoningEffort::Low,
+        ReasoningEffort::Medium => GenaiReasoningEffort::Medium,
+        ReasoningEffort::High => GenaiReasoningEffort::High,
     }
 }
 

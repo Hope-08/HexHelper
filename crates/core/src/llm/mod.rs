@@ -4,7 +4,7 @@ pub mod prompt;
 
 pub use client::LlmClient;
 pub use config::{
-    AppConfig, ConfigError, LlmConfig, LlmProfile, Protocol, ResolvedLlmProfile,
+    AppConfig, ConfigError, LlmConfig, LlmProfile, Protocol, ReasoningEffort, ResolvedLlmProfile,
 };
 pub use prompt::{
     build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
@@ -102,6 +102,8 @@ mod tests {
                 Protocol::Ollama => "qwen2.5:7b".to_string(),
             },
             extra_headers,
+            max_tokens: 2048,
+            reasoning_effort: None,
             timeout_ms: None,
         }
     }
@@ -187,8 +189,50 @@ mod tests {
             assert!(request.body.contains("\"model\":\"gpt-4.1-mini\""));
             assert!(request.body.contains("\"instructions\""));
             assert!(request.body.contains("\"input\""));
+            assert!(request.body.contains("\"max_output_tokens\":2048"));
+            assert!(!request.body.contains("\"reasoning\""));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn openai_responses_passes_max_tokens_and_reasoning_effort() {
+        let mock = start_mock(|request| {
+            assert_eq!(request.path, "/v1/responses");
+            assert!(request.body.contains("\"max_output_tokens\":4096"));
+            assert!(request.body.contains("\"reasoning\":{\"effort\":\"medium\"}"));
+            MockResponse::json(format!(
+                r#"{{"output_text":{}}}"#,
+                serde_json::to_string(ADVICE_JSON).unwrap()
+            ))
+        })
+        .await;
+        let mut profile = profile(Protocol::OpenAiResponses, format!("{}/v1", mock.base_url));
+        profile.max_tokens = 4096;
+        profile.reasoning_effort = Some(ReasoningEffort::Medium);
+        let client = LlmClient::new("test".to_string(), profile, 5000).unwrap();
+        let response = client.advise(&sample_request()).await.unwrap();
+        assert_eq!(response.pick, "无限循环往复");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_passes_max_tokens_and_reasoning_effort() {
+        let mock = start_mock(|request| {
+            assert_eq!(request.path, "/v1/chat/completions");
+            assert!(request.body.contains("\"max_tokens\":4096"));
+            assert!(request.body.contains("\"reasoning_effort\":\"high\""));
+            MockResponse::json(format!(
+                r#"{{"id":"chatcmpl-1","object":"chat.completion","model":"deepseek-chat","choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":"stop"}}]}}"#,
+                serde_json::to_string(ADVICE_JSON).unwrap()
+            ))
+        })
+        .await;
+        let mut profile = profile(Protocol::OpenAiChat, format!("{}/v1", mock.base_url));
+        profile.max_tokens = 4096;
+        profile.reasoning_effort = Some(ReasoningEffort::High);
+        let client = LlmClient::new("test".to_string(), profile, 5000).unwrap();
+        let response = client.advise(&sample_request()).await.unwrap();
+        assert_eq!(response.pick, "无限循环往复");
     }
 
     #[tokio::test]

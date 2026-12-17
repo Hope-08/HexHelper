@@ -12,7 +12,7 @@ pub use data::{
 pub use llm::{
     build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
     AdvicePickedAugment, AdviceRequest, AdviceResponse, AppConfig, LlmAdvisor, LlmClient,
-    LlmError, Protocol,
+    LlmError, Protocol, ReasoningEffort,
 };
 pub use ranker::{
     name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero,

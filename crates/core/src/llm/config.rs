@@ -11,6 +11,30 @@ fn default_timeout_ms() -> u64 {
     4000
 }
 
+fn default_max_tokens() -> u32 {
+    2048
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     #[serde(rename = "openai_chat")]
@@ -61,6 +85,10 @@ pub struct LlmProfile {
     #[serde(default)]
     pub api_key: String,
     pub model: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
     #[serde(default)]
@@ -144,6 +172,82 @@ mod tests {
         );
         assert_eq!(config.llm.profiles["gemini_example"].protocol, Protocol::Gemini);
         assert_eq!(config.llm.profiles["ollama_local"].protocol, Protocol::Ollama);
+        for profile in config.llm.profiles.values() {
+            assert_eq!(profile.max_tokens, 2048);
+        }
+        assert_eq!(
+            config.llm.profiles["openai_responses_example"].reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(config.llm.profiles["default"].reasoning_effort, None);
+    }
+
+    #[test]
+    fn max_tokens_defaults_to_2048_when_absent() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "default",
+                "profiles": {
+                    "default": {
+                        "protocol": "openai_chat",
+                        "base_url": "http://127.0.0.1:1/v1",
+                        "api_key": "k",
+                        "model": "m"
+                    }
+                }
+            }
+        }"#;
+        let config = AppConfig::from_str(text).unwrap();
+        let profile = &config.llm.profiles["default"];
+        assert_eq!(profile.max_tokens, 2048);
+        assert_eq!(profile.reasoning_effort, None);
+        assert_eq!(config.llm.timeout_ms, 4000);
+    }
+
+    #[test]
+    fn parses_max_tokens_and_reasoning_effort_values() {
+        for (raw, expected) in [
+            ("none", ReasoningEffort::None),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+        ] {
+            let text = format!(
+                r#"{{
+                    "llm": {{
+                        "active_profile": "p",
+                        "profiles": {{
+                            "p": {{
+                                "protocol": "openai_responses",
+                                "model": "m",
+                                "max_tokens": 4096,
+                                "reasoning_effort": "{raw}"
+                            }}
+                        }}
+                    }}
+                }}"#
+            );
+            let config = AppConfig::from_str(&text).unwrap();
+            let profile = &config.llm.profiles["p"];
+            assert_eq!(profile.max_tokens, 4096);
+            assert_eq!(profile.reasoning_effort, Some(expected));
+            assert_eq!(expected.as_str(), raw);
+        }
+
+        let invalid = r#"{
+            "llm": {
+                "active_profile": "p",
+                "profiles": {
+                    "p": {
+                        "protocol": "openai_responses",
+                        "model": "m",
+                        "reasoning_effort": "extreme"
+                    }
+                }
+            }
+        }"#;
+        assert!(AppConfig::from_str(invalid).is_err());
     }
 
     #[test]

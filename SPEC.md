@@ -88,6 +88,7 @@ HexHelper/
         "base_url": "https://api.deepseek.com/v1",
         "api_key": "",
         "model": "deepseek-chat",
+        "max_tokens": 2048,
         "extra_headers": {}
       },
       "openai_responses_example": {
@@ -95,13 +96,16 @@ HexHelper/
         "base_url": "https://api.openai.com/v1",
         "api_key": "",
         "model": "gpt-4.1-mini",
-        "extra_headers": {}
+        "max_tokens": 2048,
+        "extra_headers": {},
+        "reasoning_effort": "low"
       },
       "anthropic_example": {
         "protocol": "anthropic",
         "base_url": "https://api.anthropic.com",
         "api_key": "",
         "model": "claude-3-5-haiku-latest",
+        "max_tokens": 2048,
         "extra_headers": {}
       },
       "gemini_example": {
@@ -109,6 +113,7 @@ HexHelper/
         "base_url": "",
         "api_key": "",
         "model": "gemini-2.5-flash",
+        "max_tokens": 2048,
         "extra_headers": {}
       },
       "ollama_local": {
@@ -116,6 +121,7 @@ HexHelper/
         "base_url": "http://127.0.0.1:11434",
         "api_key": "",
         "model": "qwen2.5:7b",
+        "max_tokens": 2048,
         "extra_headers": {}
       }
     }
@@ -128,7 +134,7 @@ HexHelper/
   3. `anthropic`（Anthropic Messages API `/v1/messages`，支持自定义 `base_url`）
   4. `gemini`（Google Gemini 原生协议，支持自定义 `base_url`）
   5. `ollama`（本地/局域网无鉴权 Ollama；当 `api_key` 非空时自动附加 `Authorization: Bearer`，原生兼容 Ollama Cloud）
-- **实现策略**：优先通过 `genai` crate + `ServiceTargetResolver` 统一调度 `openai_chat` / `anthropic` / `gemini` / `ollama`（并为 `ollama` 非空 `api_key` 显式注入 Bearer 请求头）；对于 `openai_responses` 提供轻量 `reqwest` 适配器，对外统一暴露 `LlmAdvisor` trait。
+- **实现策略**：优先通过 `genai` crate + `ServiceTargetResolver` 统一调度 `openai_chat` / `anthropic` / `gemini` / `ollama`（并为 `ollama` 非空 `api_key` 显式注入 Bearer 请求头）；对于 `openai_responses` 提供轻量 `reqwest` 适配器，对外统一暴露 `LlmAdvisor` trait。每个 profile 支持可选 `max_tokens`（默认 `2048`，避免思考模型耗尽输出预算）与 `reasoning_effort`（`none` / `low` / `medium` / `high`）。
 
 #### 防幻觉输入与极简 JSON 输出
 - 输入只传结构化上下文（控制 <= 900 tokens）：当前英雄基础信息与三件套、已选海克斯精确原文、3 张候选卡精确原文 + Wilson 胜率/场次/警告标记、敌方 5 英雄列表（若有）。
@@ -150,8 +156,9 @@ HexHelper/
   - `y = H / 2.0 + dy_norm * H`
   - `w = w_norm * H`, `h = h_norm * H`
 - 支持按分辨率保存覆盖配置 `data/layout_{W}x{H}.json`，缺失时回退默认比例。
+- **外部截屏与本地 OCR**：外部窗口截屏采用 `xcap`（Windows Graphics Capture）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载轻量 PP-OCRv4 中文识别模型（通过 `hex-cli download-ocr` 幂等下载到被忽略的 `data/models/ocr/`），针对 3 个裁剪标题槽逐槽识别，无需检测模型。
 - **模糊匹配**：OCR 输出字符串去除空白/标点后，通过编辑距离与包含度匹配 `knowledge_bundle.json` 中候选集合，输出置信度。
-- **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 必须基于 Trait 抽象，支持从 `fixtures/` 加载本地 PNG + `allgamedata.json`，开发机不开 LOL 即可端到端调试与测试。
+- **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 基于 Trait 抽象，支持通过 `hex-cli replay` 从 `fixtures/` 加载本地 PNG + `allgamedata_sample.json`，开发机不开 LOL 即可端到端调试与测试。
 
 ---
 
