@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_REPO_BASE: &str = "https://raw.githubusercontent.com/czgreat/aramhex-data/main";
+pub const DEFAULT_REPO_BASE: &str = "https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main";
+pub const FALLBACK_REPO_BASE: &str = "https://raw.githubusercontent.com/czgreat/aramhex-data/main";
 pub const DEFAULT_CDRAGON_BASE: &str = "https://raw.communitydragon.org/latest";
 pub const DEFAULT_CACHE_PATH: &str = "data/cache/knowledge_bundle.json";
 
@@ -264,10 +265,31 @@ pub async fn fetch_latest_meta(source: &SyncSource) -> Result<RemotePatchMeta, D
             url: "client-build".to_string(),
             source: source_err,
         })?;
-    let repo_base = source.repo_base.trim_end_matches('/');
+    let (repo_base, latest_text) = fetch_latest_text(&client, source).await?;
     let latest_url = format!("{repo_base}/latest.json");
-    let latest_text = fetch_text(&client, &latest_url).await?;
     parse_json(&latest_text, &latest_url)
+}
+
+/// 按顺序尝试可用数据源（jsDelivr 镜像优先，失败时回退 GitHub Raw），返回选中的源及 latest.json 内容。
+async fn fetch_latest_text(
+    client: &reqwest::Client,
+    source: &SyncSource,
+) -> Result<(String, String), DataError> {
+    let primary = source.repo_base.trim_end_matches('/').to_string();
+    let bases: Vec<String> = if primary == DEFAULT_REPO_BASE {
+        vec![primary, FALLBACK_REPO_BASE.to_string()]
+    } else {
+        vec![primary]
+    };
+    let mut last_error = None;
+    for base in bases {
+        let url = format!("{base}/latest.json");
+        match fetch_text(client, &url).await {
+            Ok(text) => return Ok((base, text)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.expect("至少存在一个数据源"))
 }
 
 pub async fn sync_and_save(
@@ -289,11 +311,10 @@ pub async fn fetch_bundle(source: &SyncSource) -> Result<KnowledgeBundle, DataEr
             source: source_err,
         })?;
 
-    let repo_base = source.repo_base.trim_end_matches('/');
     let cdragon_base = source.cdragon_base.trim_end_matches('/');
 
+    let (repo_base, latest_text) = fetch_latest_text(&client, source).await?;
     let latest_url = format!("{repo_base}/latest.json");
-    let latest_text = fetch_text(&client, &latest_url).await?;
     let latest: RawLatest = parse_json(&latest_text, &latest_url)?;
     let data_path = latest.path.trim_matches('/');
     let data_base = format!("{repo_base}/{data_path}");

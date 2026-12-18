@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use image::{imageops, RgbaImage};
 use ort::environment::Environment;
@@ -30,6 +30,21 @@ pub const OCR_DICT_URLS: &[&str] = &[
 ];
 pub const OCR_MIN_MODEL_BYTES: u64 = 1_000_000;
 pub const OCR_MIN_DICT_LINES: usize = 1000;
+
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+/// ONNX Runtime 2.x 每个进程只允许创建一个 Environment，REC 与 DET 引擎共用同一实例。
+pub(crate) fn shared_ort_env() -> Result<&'static Environment, CaptureError> {
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .with_name("hexhelper-ocr")
+                .build()
+                .map_err(|error| format!("初始化 ONNX Runtime 环境失败: {error}"))
+        })
+        .as_ref()
+        .map_err(|message| CaptureError::Ocr(message.clone()))
+}
 
 const REC_HEIGHT: u32 = 48;
 const REC_MAX_WIDTH: u32 = 320;
@@ -86,10 +101,7 @@ impl OnnxOcrEngine {
             });
         }
         let dictionary = load_dictionary(dict_path)?;
-        let environment = ort::init()
-            .with_name("hexhelper-ocr")
-            .build()
-            .map_err(|error| CaptureError::Ocr(format!("初始化 ONNX Runtime 环境失败: {error}")))?;
+        let environment = shared_ort_env()?.clone();
         let mut builder = Session::builder(&environment)
             .map_err(|error| CaptureError::Ocr(format!("创建 ONNX 会话构建器失败: {error}")))?;
         let session = builder

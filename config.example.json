@@ -6,26 +6,26 @@
     "profiles": {
       "default": {
         "protocol": "openai_chat",
-        "base_url": "https://api.deepseek.com/v1",
+        "base_url": "",
         "api_key": "",
-        "model": "deepseek-chat",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
       "openai_responses_example": {
         "protocol": "openai_responses",
-        "base_url": "https://api.openai.com/v1",
+        "base_url": "",
         "api_key": "",
-        "model": "gpt-4.1-mini",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {},
         "reasoning_effort": "low"
       },
       "anthropic_example": {
         "protocol": "anthropic",
-        "base_url": "https://api.anthropic.com",
+        "base_url": "",
         "api_key": "",
-        "model": "claude-3-5-haiku-latest",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
@@ -33,15 +33,15 @@
         "protocol": "gemini",
         "base_url": "",
         "api_key": "",
-        "model": "gemini-2.5-flash",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
       "ollama_local": {
         "protocol": "ollama",
-        "base_url": "http://127.0.0.1:11434",
+        "base_url": "",
         "api_key": "",
-        "model": "qwen2.5:7b",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       }

@@ -81,7 +81,7 @@ pub enum SmartPlan {
 /// 两阶段管道中聪明层的纯决策逻辑：禁用 / 配置无效 / 缺少 Key 时静默降级本地摘要。
 pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
     if !loaded.config.llm.enabled {
-        return SmartPlan::Skipped("未开启 AI 选卡建议，当前显示本地大数据推荐。".to_string());
+        return SmartPlan::Skipped("未开启 AI 建议，当前显示本地大数据推荐。".to_string());
     }
     let resolved = match loaded.config.llm.resolve() {
         Ok(resolved) => resolved,

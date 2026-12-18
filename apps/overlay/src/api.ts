@@ -42,6 +42,7 @@ export const api = {
   testLlmConnection: () => call<TestConnectionResult>("test_llm_connection"),
   checkSyncData: (force = false) => call<SyncCheckResult>("check_sync_data", { force }),
   minimizeMainWindow: () => call<void>("minimize_main_window"),
+  toggleMaximizeMainWindow: () => call<boolean>("toggle_maximize_main_window"),
   hideMainWindow: () => call<void>("hide_main_window"),
 };
 

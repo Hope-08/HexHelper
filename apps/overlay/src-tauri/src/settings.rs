@@ -149,6 +149,7 @@ pub fn apply_settings(
     if request.profiles.is_empty() {
         return Err("至少需要保留一个 LLM 配置".to_string());
     }
+    let active_profile = request.active_profile.trim().to_string();
     let existing = &loaded.config.llm.profiles;
     let mut profiles = HashMap::new();
     let mut seen = HashSet::new();
@@ -162,7 +163,7 @@ pub fn apply_settings(
             return Err(format!("配置名称重复: {name}"));
         }
         let model = input.model.trim();
-        if model.is_empty() {
+        if request.enabled && name == active_profile && model.is_empty() {
             return Err(format!("配置 {name} 缺少 model"));
         }
         let max_tokens = input.max_tokens.unwrap_or(2048);
@@ -202,7 +203,6 @@ pub fn apply_settings(
         );
     }
 
-    let active_profile = request.active_profile.trim().to_string();
     if !profiles.contains_key(&active_profile) {
         return Err(format!("active_profile '{active_profile}' 不在配置列表中"));
     }

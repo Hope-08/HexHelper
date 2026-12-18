@@ -105,3 +105,26 @@ pub fn show_hud_no_activate(window: &WebviewWindow) {
     }
     let _ = window.show();
 }
+
+/// 隐藏 HUD 窗口：必须与 show_hud_no_activate 一样走原生 ShowWindow，
+/// 否则 Tauri/tao 内部记录的可见状态与真实窗口不一致，hide() 会变成空操作。
+pub fn hide_hud_window(window: &WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            ShowWindow(hwnd.0, SW_HIDE);
+        }
+        return;
+    }
+    let _ = window.hide();
+}
+
+pub fn is_hud_window_visible(window: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        return unsafe { IsWindowVisible(hwnd.0) != 0 };
+    }
+    window.is_visible().unwrap_or(false)
+}

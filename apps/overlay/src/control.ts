@@ -56,13 +56,13 @@ const PROTOCOLS: Protocol[] = [
 ];
 
 const EFFORTS: Array<{ value: ReasoningEffort | ""; label: string }> = [
-  { value: "", label: "default" },
-  { value: "none", label: "none" },
-  { value: "low", label: "low" },
-  { value: "medium", label: "medium" },
-  { value: "high", label: "high" },
-  { value: "xhigh", label: "xhigh" },
-  { value: "max", label: "max" },
+  { value: "", label: "默认（不传）" },
+  { value: "none", label: "关闭" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "很高" },
+  { value: "max", label: "最高" },
 ];
 
 function isLocalOllamaUrl(url: string): boolean {
@@ -95,22 +95,22 @@ const THEMES: Array<{
     id: "eclipse",
     label: "源计划：净化",
     code: "VAYNE // 01",
-    grad: "linear-gradient(90deg, rgba(192,38,211,0.18), #C026D3 45%, #F5E1FF 78%, #7C3AED)",
-    glow: "rgba(192,38,211,0.85)",
+    grad: "linear-gradient(90deg, rgba(168,85,247,0.12), #A855F7 42%, #F3E8FF 80%, #7C3AED)",
+    glow: "rgba(168,85,247,0.55)",
   },
   {
     id: "pyre",
     label: "源计划：林",
     code: "YI // 02",
-    grad: "linear-gradient(90deg, rgba(255,75,31,0.18), #FF4B1F 45%, #FFF1E6 78%, #FF8A1E)",
-    glow: "rgba(255,75,31,0.85)",
+    grad: "linear-gradient(90deg, rgba(255,122,0,0.12), #FF7A00 42%, #FFE7CC 80%, #FF8A00)",
+    glow: "rgba(255,122,0,0.55)",
   },
   {
     id: "frost",
     label: "源计划：联合",
     code: "ASHE // 03",
-    grad: "linear-gradient(90deg, rgba(0,229,255,0.18), #00E5FF 45%, #ECFEFF 78%, #38F9D7)",
-    glow: "rgba(0,229,255,0.85)",
+    grad: "linear-gradient(90deg, rgba(56,189,248,0.12), #38BDF8 42%, #E0F2FE 80%, #3B82F6)",
+    glow: "rgba(56,189,248,0.50)",
   },
 ];
 
@@ -119,11 +119,14 @@ function messageOf(error: unknown): string {
   return String(error);
 }
 
-function nowTimeHm(): string {
+function nowDateTime(): string {
   const now = new Date();
+  const yyyy = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
+  return `${yyyy}-${month}-${day} ${hh}:${mm}`;
 }
 
 function draftFromView(view: SettingsView): Draft {
@@ -200,7 +203,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   let modelsBusy = false;
   let modelsDropdownOpen = false;
   let showApiKey = false;
-  let lastCheckedAt = nowTimeHm();
+  let lastCheckedAt = nowDateTime();
   let recordingKey: "trigger_analyze" | "toggle_visibility" | null = null;
   let connMsg: { text: string; kind: "success" | "error" | "info" } | null = null;
 
@@ -216,8 +219,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
         <div class="splash-layer splash-frost"></div>
       </div>
       <div class="chassis-vignette" aria-hidden="true"></div>
-      <div class="chassis-bg-grid" aria-hidden="true"></div>
-      <div class="chassis-laser-rail" aria-hidden="true"></div>
 
       <div class="win-titlebar" data-tauri-drag-region>
         <div class="win-drag-area" data-tauri-drag-region>
@@ -229,7 +230,10 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           <button type="button" id="btn-win-min" class="win-ctrl-btn" title="最小化">
             <svg aria-hidden="true" width="11" height="11" viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.4"/></svg>
           </button>
-          <button type="button" id="btn-win-close" class="win-ctrl-btn is-close" title="缩进系统托盘">
+          <button type="button" id="btn-win-max" class="win-ctrl-btn" title="最大化 / 还原">
+            <svg aria-hidden="true" width="10" height="10" viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <button type="button" id="btn-win-close" class="win-ctrl-btn is-close" title="缩到系统托盘">
             <svg aria-hidden="true" width="11" height="11" viewBox="0 0 12 12"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5" stroke="currentColor" stroke-width="1.4"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5" stroke="currentColor" stroke-width="1.4"/></svg>
           </button>
         </div>
@@ -240,7 +244,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           <div class="top-row">
             <div class="brand-left">
               <div class="logo-box" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
                   <polygon points="12,1.5 22.5,12 12,22.5 1.5,12" stroke="url(#projGrad)" stroke-width="1.7" fill="rgba(255,255,255,0.03)"/>
                   <polygon points="12,5.5 18.5,12 12,18.5 5.5,12" stroke="rgba(241,245,249,0.38)" stroke-width="1"/>
                   <polygon points="12,8 16,12 12,16 8,12" fill="url(#projGrad)"/>
@@ -271,32 +275,26 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
                 </button>
               </div>
               <button type="button" id="btn-preview-hud" class="btn-ghost sm">
-                <span class="btn-glyph" aria-hidden="true">◈</span> 预览悬浮条
+                <span class="btn-glyph" aria-hidden="true">◆</span> 预览悬浮条
               </button>
             </div>
           </div>
           <div class="tip-strip">
-            <span class="tip-tag">SYS</span>
-            <span>英雄联盟需设为 <strong>无边框</strong> 或 <strong>窗口化</strong> · 点右上角 × 会缩进系统托盘继续后台守望</span>
+            <span class="tip-tag">提示</span>
+            <span>英雄联盟请用 <strong>无边框</strong> 或 <strong>窗口化</strong> 模式运行 · 点右上角 <strong>×</strong> 会缩到系统托盘，程序继续在后台识别</span>
           </div>
         </section>
 
         <section id="theme-row" class="theme-grid"></section>
 
-        <section class="b-card is-primary">
-          <span class="hud-corner tl" aria-hidden="true"></span>
-          <span class="hud-corner tr" aria-hidden="true"></span>
-          <span class="hud-corner bl" aria-hidden="true"></span>
-          <span class="hud-corner br" aria-hidden="true"></span>
+        <section id="ai-card" class="b-card is-primary">
           <div class="b-card-head">
             <div class="b-title-group">
-              <span class="b-title-bar" aria-hidden="true"></span>
-              <span class="b-title">AI 选卡顾问</span>
-              <span class="b-code">TACTICAL CORE</span>
-              <span class="optional-pill">选配 · 不填密钥也能用本地大数据</span>
+              <span class="b-title">AI 建议</span>
+              <span class="optional-pill">可选，按阵容和出装给出选卡建议</span>
             </div>
             <div class="switch-group">
-              <span class="switch-label">开启 AI 建议</span>
+              <span class="switch-label">启用</span>
               <button type="button" id="sw-ai-enabled" class="switch-track" role="switch" aria-checked="true">
                 <span class="switch-thumb"></span>
               </button>
@@ -306,7 +304,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           <div id="prof-form"></div>
 
           <div class="b-card-foot">
-            <button type="button" id="btn-save" class="btn-cta">保存设置</button>
+            <button type="button" id="btn-save" class="btn-cta">保存</button>
             <button type="button" id="btn-test" class="btn-ghost">测试连接</button>
             <span id="conn-msg" class="conn-msg hidden"></span>
           </div>
@@ -314,26 +312,22 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
         <section class="bottom-grid">
           <div class="b-card">
-            <span class="hud-corner tl" aria-hidden="true"></span>
-            <span class="hud-corner br" aria-hidden="true"></span>
             <div class="b-mini-head">
-              <span class="b-mini-title">兜底快捷键</span>
-              <span class="b-code">HOTKEYS</span>
+              <span class="b-mini-title">快捷键</span>
+              <span class="dim-note">点击按键可修改</span>
             </div>
             <div id="hk-list" class="hk-list"></div>
           </div>
 
           <div class="b-card sync-card">
-            <span class="hud-corner tl" aria-hidden="true"></span>
-            <span class="hud-corner br" aria-hidden="true"></span>
             <div class="sync-head">
-              <span class="b-mini-title">胜率库自动更新</span>
-              <span class="dim-note">每 6 小时静默检查</span>
+              <span class="b-mini-title">大数据更新</span>
+              <span class="dim-note">每 6 小时检查一次</span>
             </div>
             <div id="sync-summary" class="sync-summary"></div>
             <div class="sync-foot">
               <span id="sync-time" class="sync-time"></span>
-              <button type="button" id="btn-check-sync" class="btn-ghost xs">立即检查更新</button>
+              <button type="button" id="btn-check-sync" class="btn-ghost xs">检查更新</button>
             </div>
           </div>
         </section>
@@ -354,6 +348,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   window.addEventListener("resize", fitControlScale);
 
   const winMinBtn = requireElement<HTMLButtonElement>("#btn-win-min", root);
+  const winMaxBtn = requireElement<HTMLButtonElement>("#btn-win-max", root);
   const winCloseBtn = requireElement<HTMLButtonElement>("#btn-win-close", root);
   const patchBadgeEl = requireElement<HTMLSpanElement>("#patch-badge", root);
   const watcherPillEl = requireElement<HTMLSpanElement>("#watcher-pill", root);
@@ -362,6 +357,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   const swAutoDetect = requireElement<HTMLButtonElement>("#sw-auto-detect", root);
   const previewBtn = requireElement<HTMLButtonElement>("#btn-preview-hud", root);
   const themeRowEl = requireElement<HTMLDivElement>("#theme-row", root);
+  const aiCardEl = requireElement<HTMLElement>("#ai-card", root);
   const swAiEnabled = requireElement<HTMLButtonElement>("#sw-ai-enabled", root);
   const profFormEl = requireElement<HTMLDivElement>("#prof-form", root);
   const saveBtn = requireElement<HTMLButtonElement>("#btn-save", root);
@@ -384,7 +380,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   }
 
   function renderTopAndSync(): void {
-    patchBadgeEl.textContent = status.patch ? status.patch : "同步中";
+    patchBadgeEl.textContent = status.patch ? `v${status.patch}` : "同步中";
     watcherDotEl.dataset.state = watcher.state;
     watcherPillEl.dataset.state = watcher.state;
     watcherLabelEl.textContent = watcher.label;
@@ -395,17 +391,17 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     if (status.bundle_ready) {
       syncSummaryEl.innerHTML = `版本 <strong>${esc(status.patch ?? "-")}</strong> · ${formatNumber(
         status.hero_count,
-      )} 英雄 / ${formatNumber(status.augment_count)} 海克斯`;
+      )} 个英雄 / ${formatNumber(status.augment_count)} 个海克斯`;
       syncTimeEl.textContent = `已是最新 · ${lastCheckedAt}`;
       syncTimeEl.className = "sync-time ok";
     } else {
-      syncSummaryEl.textContent = status.bundle_error ?? "正在联网拉取最新胜率库…";
-      syncTimeEl.textContent = "等待同步";
+      syncSummaryEl.textContent = status.bundle_error ?? "正在获取最新大数据…";
+      syncTimeEl.textContent = "等待更新";
       syncTimeEl.className = "sync-time";
     }
 
     checkSyncBtn.disabled = syncBusy;
-    checkSyncBtn.textContent = syncBusy ? "检查中…" : "立即检查更新";
+    checkSyncBtn.textContent = syncBusy ? "检查中…" : "检查更新";
   }
 
   function renderThemes(): void {
@@ -414,7 +410,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       return `
         <button type="button" class="theme-card${active ? " active" : ""}" data-theme-id="${item.id}">
           <span class="theme-visor-row">
-            <span class="theme-visor-bar" style="background:${item.grad};box-shadow:0 0 12px ${item.glow}"></span>
+            <span class="theme-visor-bar" style="background:${item.grad};box-shadow:0 0 10px ${item.glow}"></span>
             <span class="theme-code">${esc(item.code)}</span>
           </span>
           <span class="theme-bottom-row">
@@ -431,10 +427,10 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     if (!profile) return "";
     const allModels = fetchedModels.get(profile.name) ?? [];
     if (modelsBusy) {
-      return `<div class="model-dd-empty">正在请求 /models 接口…</div>`;
+      return `<div class="model-dd-empty">正在拉取模型列表…</div>`;
     }
     if (allModels.length === 0) {
-      return `<div class="model-dd-empty">点击右侧刷新按钮从接口拉取可用模型，或直接手填</div>`;
+      return `<div class="model-dd-empty">点右侧刷新按钮从接口拉取模型，也可以直接输入</div>`;
     }
     const q = profile.model.trim().toLowerCase();
     const exactMatch = allModels.some((m) => m.toLowerCase() === q);
@@ -443,7 +439,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       ? allModels
       : allModels.filter((m) => m.toLowerCase().includes(q));
     if (list.length === 0) {
-      return `<div class="model-dd-empty">无匹配模型，可直接保留手动输入</div>`;
+      return `<div class="model-dd-empty">没有匹配的模型，可以直接手动输入</div>`;
     }
     return list
       .slice(0, 80)
@@ -472,6 +468,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   function renderAiSection(): void {
     swAiEnabled.classList.toggle("on", draft.enabled);
     swAiEnabled.setAttribute("aria-checked", String(draft.enabled));
+    aiCardEl.classList.toggle("is-disabled", !draft.enabled);
+    if (!draft.enabled) modelsDropdownOpen = false;
 
     const idx = activeProfileIndex();
     const profile = currentProfile();
@@ -482,7 +480,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     const keyPlaceholder =
       profile.has_api_key && !profile.clear_api_key
         ? `已保存（${profile.api_key_masked}），留空不变`
-        : "留空则免密钥使用本地大数据推荐";
+        : "输入 API 密钥（本地 Ollama 可留空）";
 
     const protocolOptions = PROTOCOLS.map(
       (p) =>
@@ -502,8 +500,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     const canFetch = canFetchModelsFor(profile);
     const fetchDisabledTip =
       profile.protocol === "ollama"
-        ? "请先填写接口地址（云端 Ollama 还需填写 API 密钥）"
-        : "请先填写接口地址和 API 密钥后再拉取模型";
+        ? "先填接口地址（云端 Ollama 还需要 API 密钥）"
+        : "填好接口地址和 API 密钥后才能拉取模型";
 
     profFormEl.innerHTML = `
       <div class="ai-grid">
@@ -547,16 +545,16 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
         <div class="field-item model-combo">
           <div class="label-row">
-            <span class="b-label">模型名称</span>
-            ${cachedCount > 0 ? `<span class="dim-note">已拉取 ${cachedCount} 个</span>` : ""}
+            <span class="b-label">模型</span>
+            ${cachedCount > 0 ? `<span class="dim-note">已有 ${cachedCount} 个模型</span>` : ""}
           </div>
           <div class="field-shell">
             <input id="inp-model" class="shell-input mono" name="model" data-field="model" data-idx="${idx}" type="text" value="${esc(
               profile.model,
-            )}" placeholder="${canFetch ? "输入或点右侧拉取模型" : "填完地址和密钥后可下拉选择"}" autocomplete="off" spellcheck="false" />
+            )}" placeholder="${canFetch ? "输入模型名，或点右侧拉取列表" : "填好地址和密钥后可拉取列表"}" autocomplete="off" spellcheck="false" />
             <div class="shell-tools">
               <button type="button" id="btn-fetch-models" class="shell-icon-btn${modelsBusy ? " spinning" : ""}" title="${
-                canFetch ? "从 /models 接口拉取模型列表" : fetchDisabledTip
+                canFetch ? "从接口拉取模型列表" : fetchDisabledTip
               }" ${modelsBusy || !canFetch ? "disabled" : ""}>
                 <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               </button>
@@ -573,8 +571,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
         </div>
 
         <label class="field-item">
-          <span class="b-label mono">reasoning_effort</span>
-          <select class="b-select mono" name="reasoning_effort" data-field="reasoning_effort" data-idx="${idx}" title="不确定的模型保持 default（不传该参数）即可">
+          <span class="b-label">推理强度</span>
+          <select class="b-select mono" name="reasoning_effort" data-field="reasoning_effort" data-idx="${idx}" title="不确定就保持默认，不会传这个参数">
             <button type="button"><selectedcontent></selectedcontent></button>
             ${effortOptions}
           </select>
@@ -582,9 +580,19 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       </div>
     `;
 
-    saveBtn.disabled = saveBusy || testBusy;
-    testBtn.disabled = saveBusy || testBusy;
-    saveBtn.textContent = saveBusy ? "保存中…" : "保存设置";
+    if (!draft.enabled) {
+      profFormEl
+        .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
+          "input, select, button",
+        )
+        .forEach((el) => {
+          el.disabled = true;
+        });
+    }
+
+    saveBtn.disabled = saveBusy || testBusy || !draft.enabled;
+    testBtn.disabled = saveBusy || testBusy || !draft.enabled;
+    saveBtn.textContent = saveBusy ? "保存中…" : "保存";
     testBtn.textContent = testBusy ? "测试中…" : "测试连接";
     if (connMsg) {
       connMsgEl.textContent = connMsg.text;
@@ -603,13 +611,13 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
     hkListEl.innerHTML = `
       <div class="hk-row">
-        <span class="hk-label">手动强刷识卡</span>
+        <span class="hk-label">手动识别一次</span>
         <button type="button" class="keycap-box${
           recordingKey === "trigger_analyze" ? " recording" : ""
         }" data-hk="trigger_analyze">${esc(analyzeText)}</button>
       </div>
       <div class="hk-row">
-        <span class="hk-label">紧急隐藏 / 显示</span>
+        <span class="hk-label">隐藏 / 显示悬浮条</span>
         <button type="button" class="keycap-box${
           recordingKey === "toggle_visibility" ? " recording" : ""
         }" data-hk="toggle_visibility">${esc(visText)}</button>
@@ -630,14 +638,14 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     const canFetch = canFetchModelsFor(profile);
     const tip =
       profile.protocol === "ollama"
-        ? "请先填写接口地址（云端 Ollama 还需填写 API 密钥）"
-        : "请先填写接口地址和 API 密钥后再拉取模型";
+        ? "先填接口地址（云端 Ollama 还需要 API 密钥）"
+        : "填好接口地址和 API 密钥后才能拉取模型";
     const fetchBtn = profFormEl.querySelector<HTMLButtonElement>("#btn-fetch-models");
     const toggleBtn = profFormEl.querySelector<HTMLButtonElement>("#btn-toggle-models");
     const modelInput = profFormEl.querySelector<HTMLInputElement>("#inp-model");
     if (fetchBtn) {
       fetchBtn.disabled = modelsBusy || !canFetch;
-      fetchBtn.title = canFetch ? "从 /models 接口拉取模型列表" : tip;
+      fetchBtn.title = canFetch ? "从接口拉取模型列表" : tip;
     }
     if (toggleBtn) {
       toggleBtn.disabled = !canFetch;
@@ -645,8 +653,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     }
     if (modelInput) {
       modelInput.placeholder = canFetch
-        ? "输入或点右侧拉取模型"
-        : "填完地址和密钥后可下拉选择";
+        ? "输入模型名，或点右侧拉取列表"
+        : "填好地址和密钥后可拉取列表";
     }
     if (!canFetch && modelsDropdownOpen) {
       modelsDropdownOpen = false;
@@ -673,7 +681,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       });
       fetchedModels.set(profile.name, models);
       modelsDropdownOpen = true;
-      showToast(`已拉取 ${models.length} 个可用模型`);
+      showToast(`已获取 ${models.length} 个模型`);
     } catch (error) {
       modelsDropdownOpen = false;
       showToast(messageOf(error), "error");
@@ -692,7 +700,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       settingsView = saved;
       draft = draftFromView(saved);
       if (showOk) {
-        showToast("设置已保存并实时生效");
+        showToast("设置已保存");
       }
       return true;
     } catch (error) {
@@ -706,6 +714,12 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
   winMinBtn.addEventListener("click", () => {
     void api.minimizeMainWindow();
+  });
+
+  winMaxBtn.addEventListener("click", () => {
+    void api.toggleMaximizeMainWindow().catch((error) => {
+      showToast(messageOf(error), "error");
+    });
   });
 
   winCloseBtn.addEventListener("click", () => {
@@ -728,7 +742,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     draft.enabled = !draft.enabled;
     renderAiSection();
     await saveInternal(false);
-    showToast(`AI 选卡建议已${draft.enabled ? "开启" : "关闭"}`);
+    showToast(`AI 建议已${draft.enabled ? "开启" : "关闭"}`);
   });
 
   previewBtn.addEventListener("click", async () => {
@@ -869,7 +883,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
       const res = await api.testLlmConnection();
       connMsg = {
         text: res.ok
-          ? `✓ 连接成功 · ${res.elapsed_ms} ms`
+          ? `连接成功，耗时 ${res.elapsed_ms} ms`
           : res.message,
         kind: res.ok ? "success" : "error",
       };
@@ -925,7 +939,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     try {
       const res = await api.checkSyncData(false);
       status = res.status;
-      lastCheckedAt = nowTimeHm();
+      lastCheckedAt = nowDateTime();
       showToast(res.message);
     } catch (error) {
       showToast(messageOf(error), "error");
@@ -944,7 +958,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   await listen<StatusView>(eventNames.statusUpdated, (event) => {
     status = event.payload;
     watcher = event.payload.watcher;
-    lastCheckedAt = nowTimeHm();
+    lastCheckedAt = nowDateTime();
     renderTopAndSync();
   });
 

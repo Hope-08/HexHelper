@@ -27,7 +27,9 @@ use crate::analysis::{
 };
 use crate::portable::{load_config, pick_config_read_path};
 use crate::state::AppState;
-use crate::win32_ext::{configure_hud_window_no_activate, show_hud_no_activate};
+use crate::win32_ext::{
+    configure_hud_window_no_activate, hide_hud_window, is_hud_window_visible, show_hud_no_activate,
+};
 
 pub const HUD_BASE_WIDTH: f64 = 1080.0;
 pub const HUD_BASE_HEIGHT: f64 = 114.0;
@@ -76,7 +78,7 @@ pub fn status_view(state: &AppState) -> StatusView {
         None => (None, None, None, 0, 0),
     };
     let ocr = ocr_assets_status(&state.ocr_dir);
-    let config_source = pick_config_read_path(&state.root)
+    let config_source = pick_config_read_path(&state.config_dir)
         .and_then(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "内置默认".to_string());
     let watcher = state.watcher_status.lock().unwrap().clone();
@@ -256,22 +258,22 @@ pub fn hide_hud(app: &AppHandle) {
         tokio::time::sleep(Duration::from_millis(165)).await;
         if app_clone.state::<AppState>().preview_seq.load(Ordering::SeqCst) == seq {
             if let Some(window) = hud_window(&app_clone) {
-                let _ = window.hide();
+                hide_hud_window(&window);
             }
         }
     });
 }
 
+/// 切出游戏时仅隐藏窗口、不派发 hud-hide：保留前端已渲染内容，切回游戏时可直接恢复显示。
 pub fn hide_hud_immediate(app: &AppHandle) {
-    let _ = app.emit("hud-hide", ());
     if let Some(window) = hud_window(app) {
-        let _ = window.hide();
+        hide_hud_window(&window);
     }
 }
 
 pub fn toggle_hud_visibility(app: &AppHandle) -> Result<bool, String> {
     let window = hud_window(app).ok_or_else(|| "未找到局内悬浮窗".to_string())?;
-    let visible = window.is_visible().unwrap_or(false);
+    let visible = is_hud_window_visible(&window);
     if visible {
         hide_hud(app);
         Ok(false)
@@ -387,7 +389,10 @@ pub async fn ensure_ocr_engines(
         let rec = OnnxOcrEngine::from_paths(&model_path, &dict_path)
             .map_err(|error| format!("本地识图引擎未就绪：{error}"))?;
         let det = if det_path.is_file() {
-            OnnxOcrDetEngine::from_path(&det_path).ok().map(Arc::new)
+            Some(Arc::new(
+                OnnxOcrDetEngine::from_path(&det_path)
+                    .map_err(|error| format!("加载文本检测模型失败：{error}"))?,
+            ))
         } else {
             None
         };
@@ -399,6 +404,16 @@ pub async fn ensure_ocr_engines(
     *state.ocr_engine.lock().unwrap() = Some(rec_built.clone());
     *state.det_engine.lock().unwrap() = det_built.clone();
     Ok((rec_built, det_built))
+}
+
+fn format_snapshot_time(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (date, rest) = raw.split_once('T')?;
+    let time = rest.get(..5)?;
+    if date.len() != 10 || time.as_bytes().get(2) != Some(&b':') {
+        return None;
+    }
+    Some(format!("{date} {time}"))
 }
 
 /// 仅拉 ~200B 的 latest.json 检查是否需要更新，需要时再拉取完整胜率库并热更新内存。
@@ -416,11 +431,17 @@ pub async fn check_and_sync_bundle(
                 .await
                 .map_err(|error| format!("检查版本失败：{error}"))?;
             if remote.patch == *cur_patch && remote.seq == *cur_seq {
+                let snapshot_note = state
+                    .current_bundle()
+                    .and_then(|bundle| bundle.meta.snapshot_at.clone())
+                    .and_then(|raw| format_snapshot_time(&raw))
+                    .map(|time| format!(" · {time}"))
+                    .unwrap_or_default();
                 return Ok(SyncCheckResult {
                     updated: false,
                     patch: remote.patch,
                     seq: remote.seq,
-                    message: format!("已是最新胜率库（版本 {} · 快照 {}）", cur_patch, cur_seq),
+                    message: format!("已是最新{snapshot_note}（版本 {} · 快照 {}）", cur_patch, cur_seq),
                     status: status_view(state),
                 });
             }
@@ -429,7 +450,7 @@ pub async fn check_and_sync_bundle(
 
     let bundle = sync_and_save(&source, &state.bundle_path)
         .await
-        .map_err(|error| format!("更新胜率库失败（保留现有缓存）：{error}"))?;
+        .map_err(|error| format!("更新大数据失败（保留现有缓存）：{error}"))?;
     let patch = bundle.meta.patch.clone();
     let seq = bundle.meta.seq;
     let hero_count = bundle.meta.hero_count;
@@ -705,7 +726,7 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>().inner().clone();
     let bundle = state
         .current_bundle()
-        .ok_or_else(|| "胜率库正在同步，请稍等几秒再试。".to_string())?;
+        .ok_or_else(|| "大数据正在同步，请稍等几秒再试。".to_string())?;
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let started = Instant::now();
@@ -722,9 +743,12 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
             emit_notice(&app_handle, "未能截取英雄联盟画面（请确认游戏为无边框或窗口化）");
             return;
         };
-        let Ok((rec, det)) = ensure_ocr_engines(&state).await else {
-            emit_notice(&app_handle, "本地识图引擎未就绪");
-            return;
+        let (rec, det) = match ensure_ocr_engines(&state).await {
+            Ok(engines) => engines,
+            Err(error) => {
+                emit_notice(&app_handle, format!("本地识图引擎未就绪：{error}"));
+                return;
+            }
         };
         let layout_dir = state.layout_dir.clone();
         let bundle_task = bundle.clone();
@@ -927,7 +951,7 @@ async fn run_smart_layer(
     analysis_id: u64,
 ) -> SmartLayerPayload {
     let started = Instant::now();
-    let loaded = match load_config(&state.root) {
+    let loaded = match load_config(&state.config_dir) {
         Ok(loaded) => loaded,
         Err(message) => {
             return SmartLayerPayload {

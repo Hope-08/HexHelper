@@ -9,6 +9,7 @@ use ort::value::TensorRef;
 
 use crate::error::CaptureError;
 use crate::geo::PixelRect;
+use crate::ocr::shared_ort_env;
 
 const DET_MAX_SIDE: u32 = 768;
 const DET_BIN_THRESHOLD: f32 = 0.30;
@@ -30,10 +31,7 @@ impl OnnxOcrDetEngine {
                 path: model_path.display().to_string(),
             });
         }
-        let environment = ort::init()
-            .with_name("hexhelper-ocr-det")
-            .build()
-            .map_err(|error| CaptureError::Ocr(format!("初始化 DET ONNX 环境失败: {error}")))?;
+        let environment = shared_ort_env()?.clone();
         let mut builder = Session::builder(&environment)
             .map_err(|error| CaptureError::Ocr(format!("创建 DET 会话失败: {error}")))?;
         let session = builder

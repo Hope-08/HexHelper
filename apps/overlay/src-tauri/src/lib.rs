@@ -172,6 +172,7 @@ pub fn run() {
             commands::test_llm_connection,
             commands::check_sync_data,
             commands::minimize_main_window,
+            commands::toggle_maximize_main_window,
             commands::hide_main_window,
         ])
         .run(tauri::generate_context!())

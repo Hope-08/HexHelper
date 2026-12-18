@@ -83,7 +83,7 @@ export function tagMeta(tag: string): { label: string; cls: string } {
   }
 }
 
-/** 将浏览器 KeyboardEvent 录制成 Tauri 全局快捷键格式（如 Alt+H、F8、Ctrl+Shift+A）。 */
+/** 将浏览器 KeyboardEvent 录制成 Tauri 全局快捷键格式（如 Alt+H、Ctrl+F5、Ctrl+Shift+A）。 */
 export function recordShortcutFromEvent(event: KeyboardEvent): string | null {
   const key = event.key;
   if (["Control", "Shift", "Alt", "Meta", "Process", "Dead"].includes(key)) {

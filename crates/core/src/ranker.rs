@@ -272,12 +272,18 @@ pub fn resolve_augment(bundle: &KnowledgeBundle, query: &str) -> Option<Resolved
         });
     }
     let query_norm = normalize_name(trimmed);
-    if query_norm.is_empty() {
+    let query_len = query_norm.chars().count();
+    if query_len == 0 {
         return None;
     }
     let mut best: Option<ResolvedAugment> = None;
     for (id, augment) in &bundle.augments {
         let name_norm = normalize_name(&augment.name);
+        let name_len = name_norm.chars().count();
+        // 单字或过短的 OCR 噪声与长卡名做包含匹配会误命中，要求查询至少达到目标名长度的 60%。
+        if query_len < 2 || query_len * 5 < name_len * 3 {
+            continue;
+        }
         let score = similarity_normalized(&query_norm, &name_norm);
         if score < MATCH_THRESHOLD {
             continue;
@@ -541,6 +547,9 @@ mod tests {
         assert_eq!(resolve_augment(&bundle, "秘术重拳").unwrap().id, "1058");
         assert_eq!(resolve_augment(&bundle, "小丑学院").unwrap().id, "1310");
         assert!(resolve_augment(&bundle, "完全不存在").is_none());
+        // 单字/极短 OCR 碎片不能靠包含关系误命中长卡名
+        assert!(resolve_augment(&bundle, "技").is_none());
+        assert!(resolve_augment(&bundle, "无限").is_none());
     }
 
     #[test]

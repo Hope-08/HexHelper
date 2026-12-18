@@ -7,11 +7,11 @@ Windows 10/11 自用工具，绿色便携运行。只读本机接口和外部窗
 ## 功能
 
 - **本地胜率排序**：用 Wilson 95% 置信下界计算三张候选卡的稳健胜率，附带高分段、低样本和陷阱预警标记。纯本地计算，毫秒级返回。
-- **AI 选卡建议**（可选）：填写任意一种 LLM 协议后，异步返回与已选海克斯的联动、敌方阵容针对和出装变阵建议。不填密钥、关闭 AI 或请求超时时只展示本地数据摘要，不弹错误打断选卡。
+- **AI 建议**（可选）：填写任意一种 LLM 协议后，异步返回与已选海克斯的联动、敌方阵容针对和出装变阵建议。不配置、关闭 AI 或请求超时时只展示本地数据摘要，不弹错误打断选卡。
 - **自动识卡**：截取游戏窗口，用内置 ONNX 模型（PP-OCRv4 det + rec）识别三张卡标题并模糊匹配胜率库，自动记录当前分辨率的布局，无需手工画框校准。
 - **局内自动守望**：只在海克斯大乱斗模式生效。切出游戏自动隐藏悬浮条，选完 4 个海克斯后休眠，其他模式不占用资源。
 - **双窗口**：主控台（1080p 基准 780×622）负责配置和英雄信息，按所在显示器分辨率等比缩放并居中，跨屏移动时自动适配；局内悬浮顶条（1080p 基准 1080×114）按游戏客户区高度缩放、固定置顶且鼠标穿透，不会抢走游戏焦点。
-- **数据自动更新**：启动后和每 6 小时轻量检查 aramhex-data 是否有新版本，有变化才拉取完整数据并原子替换；断网时沿用旧缓存。
+- **大数据更新**：启动后和每 6 小时轻量检查 aramhex-data 是否有新版本，有变化才拉取完整数据并原子替换；断网时沿用旧缓存。
 
 ## 运行
 
@@ -23,7 +23,7 @@ Windows 10/11 自用工具，绿色便携运行。只读本机接口和外部窗
 
 默认热键：
 
-- `F8`：手动重新识卡
+- `Ctrl+F5`：手动重新识卡
 - `F10`：隐藏或显示悬浮条
 
 主控台右上角的 × 会缩进系统托盘继续后台守望，右键托盘图标可以重新打开主界面或退出。
@@ -48,7 +48,7 @@ cargo run -p hex-cli -- sync
 
 ## 配置
 
-配置模板是 `config.example.json`。程序按 `config.local.json` > `config.json` > `config.example.json` 的顺序读取，界面里的设置写入 `config.local.json`（不存在时写入 `config.json`），不会修改模板文件。
+配置文件保存在用户目录 `%APPDATA%\HexHelper\`：优先读取 `config.local.json`，其次 `config.json`，都没有时使用内置默认模板（与 `config.example.json` 相同）。界面里的设置写入 `config.local.json`（若已存在）或 `config.json`，不会修改模板文件。首次启动时会把便携目录中旧的 `config.json` / `config.local.json` 自动复制到该目录，重新打包或升级不会丢失配置。
 
 `llm` 部分的结构：
 
@@ -61,9 +61,9 @@ cargo run -p hex-cli -- sync
     "profiles": {
       "default": {
         "protocol": "openai_chat",
-        "base_url": "https://api.deepseek.com/v1",
+        "base_url": "",
         "api_key": "",
-        "model": "deepseek-chat",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       }
@@ -71,6 +71,8 @@ cargo run -p hex-cli -- sync
   }
 }
 ```
+
+内置模板的 `base_url` 和 `model` 默认留空，按自己的服务填写；`api_key` 默认留空。
 
 `protocol` 支持五种：
 
@@ -84,7 +86,7 @@ cargo run -p hex-cli -- sync
 
 每个 profile 还可以设置 `max_tokens`（默认 2048）和 `reasoning_effort`（`none` / `low` / `medium` / `high` / `xhigh` / `max`）。主控台的模型下拉框会通过对应协议的 `/models` 接口拉取可用模型。
 
-`config.local.json` 和 `config.json` 可能包含 API 密钥，已在 `.gitignore` 中排除，不要提交，也不要随便携包分享。
+配置文件可能包含 API 密钥，不要提交到仓库或分享给别人。
 
 ## 命令行（hex-cli）
 
@@ -126,7 +128,7 @@ cargo build --release -p hex-overlay
 powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
 ```
 
-打包脚本会复制 Release 可执行文件、`config.example.json`、`data/models/ocr/` 下的三个 OCR 模型文件和一份 `data/cache/knowledge_bundle.json` 种子，并检查输出目录中不含 `config.local.json`。
+打包脚本会复制 Release 可执行文件、`config.example.json`、`data/models/ocr/` 下的三个 OCR 模型文件和一份 `data/cache/knowledge_bundle.json` 种子，并检查输出目录中不含 `config.local.json` / `config.json`；用户配置保存在 `%APPDATA%\HexHelper\`，不随便携目录分发。
 
 ## 目录结构
 

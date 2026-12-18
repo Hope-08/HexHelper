@@ -52,11 +52,11 @@ pub fn build_local_summary(
     let headline = if all_traps {
         format!("三张胜率均偏低，建议刷新换一批 · 相对最稳【{}】", best.augment_name)
     } else if best.tags.contains(&Tag::HighEloGem) {
-        format!("大数据首推【{}】· 高分局表现亮眼，{delta_text}", best.augment_name)
+        format!("推荐【{}】· 高分局表现亮眼，{delta_text}", best.augment_name)
     } else if best.all_games == 0 {
         format!("【{}】暂无足够场次，建议结合英雄特性选择", best.augment_name)
     } else {
-        format!("大数据首推【{}】· {delta_text}", best.augment_name)
+        format!("推荐【{}】· {delta_text}", best.augment_name)
     };
 
     let detail = if !build_text.is_empty() {

@@ -9,14 +9,14 @@ use hexhelper_lol_api::{GameStateSource, LiveClientApiSource};
 use tauri::{AppHandle, Manager};
 
 use crate::service::{
-    check_and_sync_bundle, ensure_ocr_engines, hide_hud, prepare_frame_auto, publish_cards_to_hud,
-    update_watcher_status,
+    check_and_sync_bundle, emit_status_updated, ensure_ocr_engines, hide_hud, prepare_frame_auto,
+    publish_cards_to_hud, update_watcher_status,
 };
 use crate::state::AppState;
 
 const DATA_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const IDLE_POLL_MS: u64 = 3000;
-const WATCH_POLL_MS: u64 = 850;
+const WATCH_POLL_MS: u64 = 420;
 const ACTIVE_POLL_MS: u64 = 320;
 const AI_DEBOUNCE_MS: u64 = 400;
 const FRAME_DIFF_THRESHOLD: u32 = 280;
@@ -39,6 +39,8 @@ pub fn spawn_background_tasks(app: AppHandle) {
         let _ = ensure_ocr_engines(&state).await;
         loop {
             if let Err(error) = check_and_sync_bundle(&app_for_sync, &state, false).await {
+                state.set_bundle_error(format!("大数据自动更新失败：{error}"));
+                emit_status_updated(&app_for_sync, &state);
                 tracing::debug!("后台检查胜率库跳过: {error}");
             }
             tokio::time::sleep(Duration::from_secs(DATA_CHECK_INTERVAL_SECS)).await;
@@ -58,6 +60,8 @@ async fn run_match_watcher(app: AppHandle) {
     let mut displayed: Option<DisplayedSelection> = None;
     let mut miss_streak: u8 = 0;
     let mut last_sig: Option<[u8; 64]> = None;
+    let mut retry_after_failure = false;
+    let mut hud_hidden_by_focus = false;
 
     loop {
         if !state.auto_detect.load(Ordering::SeqCst) {
@@ -65,13 +69,15 @@ async fn run_match_watcher(app: AppHandle) {
                 displayed = None;
                 hide_hud(&app);
             }
-            update_watcher_status(&app, &state, "paused", "自动识别已暂停（可按热键手动识卡）");
+            retry_after_failure = false;
+            hud_hidden_by_focus = false;
+            update_watcher_status(&app, &state, "paused", "自动识别已暂停，可按快捷键手动识别");
             tokio::time::sleep(Duration::from_millis(1200)).await;
             continue;
         }
 
         let Some(bundle) = state.current_bundle() else {
-            update_watcher_status(&app, &state, "syncing", "正在初始化胜率库…");
+            update_watcher_status(&app, &state, "syncing", "正在加载大数据…");
             tokio::time::sleep(Duration::from_millis(2000)).await;
             continue;
         };
@@ -88,7 +94,9 @@ async fn run_match_watcher(app: AppHandle) {
             }
             last_sig = None;
             miss_streak = 0;
-            update_watcher_status(&app, &state, "idle", "后台守望中 · 等待进入海克斯大乱斗");
+            retry_after_failure = false;
+            hud_hidden_by_focus = false;
+            update_watcher_status(&app, &state, "idle", "后台待命，等待进入海克斯大乱斗");
             tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
             continue;
         };
@@ -99,11 +107,13 @@ async fn run_match_watcher(app: AppHandle) {
                 displayed = None;
                 hide_hud(&app);
             }
+            retry_after_failure = false;
+            hud_hidden_by_focus = false;
             update_watcher_status(
                 &app,
                 &state,
                 "sleep",
-                format!("已休眠 · 非海克斯模式 ({})", context.game_mode),
+                format!("当前模式不支持海克斯强化（{}），已暂停识别", context.game_mode),
             );
             tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
             continue;
@@ -119,6 +129,8 @@ async fn run_match_watcher(app: AppHandle) {
                 state.ai_cache.lock().unwrap().clear();
                 displayed = None;
                 last_sig = None;
+                retry_after_failure = false;
+                hud_hidden_by_focus = false;
             }
             (tracker.len(), tracker.list())
         };
@@ -139,13 +151,14 @@ async fn run_match_watcher(app: AppHandle) {
             &app,
             &state,
             "active",
-            format!("对局守望中 · {hero_display}"),
+            format!("对局中 · {hero_display}"),
         );
 
         // 3. 前台窗口门闸：切出游戏瞬间隐藏 HUD，不截屏不占 CPU。
         if !is_lol_foreground() {
-            if displayed.is_some() {
+            if displayed.is_some() && !hud_hidden_by_focus {
                 crate::service::hide_hud_immediate(&app);
+                hud_hidden_by_focus = true;
             }
             tokio::time::sleep(Duration::from_millis(WATCH_POLL_MS)).await;
             continue;
@@ -164,9 +177,18 @@ async fn run_match_watcher(app: AppHandle) {
             capturer.capture_with_area().map_err(|e| e.to_string())
         })
         .await;
-        let Ok(Ok(frame)) = captured else {
-            tokio::time::sleep(Duration::from_millis(WATCH_POLL_MS)).await;
-            continue;
+        let frame = match captured {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => {
+                tracing::debug!("截屏失败: {error}");
+                tokio::time::sleep(Duration::from_millis(WATCH_POLL_MS)).await;
+                continue;
+            }
+            Err(error) => {
+                tracing::debug!("截屏任务异常: {error}");
+                tokio::time::sleep(Duration::from_millis(WATCH_POLL_MS)).await;
+                continue;
+            }
         };
 
         // 4. 缩略图差分门闸：非展示态且画面静止时不重复跑 OCR。
@@ -181,9 +203,18 @@ async fn run_match_watcher(app: AppHandle) {
         }
         last_sig = Some(sig);
 
-        let Ok((rec, det)) = ensure_ocr_engines(&state).await else {
-            tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
-            continue;
+        let (rec, det) = match ensure_ocr_engines(&state).await {
+            Ok(engines) => engines,
+            Err(error) => {
+                update_watcher_status(
+                    &app,
+                    &state,
+                    "paused",
+                    format!("识图引擎未就绪：{error}"),
+                );
+                tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
+                continue;
+            }
         };
 
         let layout_dir = state.layout_dir.clone();
@@ -201,14 +232,35 @@ async fn run_match_watcher(app: AppHandle) {
             )
         })
         .await;
+        let ocr_elapsed = started.elapsed().as_millis();
 
         let matched_ok = match prepared {
             Ok(Ok(prepared)) if prepared.ranked.len() >= 2 => Some(prepared),
-            _ => None,
+            Ok(Ok(prepared)) => {
+                tracing::debug!(
+                    "识卡匹配不足: elapsed={ocr_elapsed}ms ranked={} slots={:?}",
+                    prepared.ranked.len(),
+                    prepared
+                        .ocr_slots
+                        .iter()
+                        .map(|slot| (slot.slot, slot.raw_text.as_str(), slot.matched_name.as_deref()))
+                        .collect::<Vec<_>>()
+                );
+                None
+            }
+            Ok(Err(error)) => {
+                tracing::debug!("识卡失败: elapsed={ocr_elapsed}ms {error}");
+                None
+            }
+            Err(error) => {
+                tracing::debug!("识卡任务异常: elapsed={ocr_elapsed}ms {error}");
+                None
+            }
         };
 
         if let Some(prepared) = matched_ok {
             miss_streak = 0;
+            retry_after_failure = false;
             let same_combo = displayed
                 .as_ref()
                 .is_some_and(|sel| sel.combo_key == prepared.combo_key);
@@ -218,6 +270,8 @@ async fn run_match_watcher(app: AppHandle) {
                     .iter()
                     .map(|s| s.matched_name.clone())
                     .collect();
+                let combo_key = prepared.combo_key.clone();
+                let ranked_count = prepared.ranked.len();
                 let next_sel = DisplayedSelection {
                     combo_key: prepared.combo_key.clone(),
                     slot_names,
@@ -236,20 +290,25 @@ async fn run_match_watcher(app: AppHandle) {
                     AI_DEBOUNCE_MS,
                 );
                 displayed = Some(next_sel);
-            } else {
-                // 切回游戏前台时重新把已锁定的 HUD 亮起来。
+                hud_hidden_by_focus = false;
+                tracing::debug!("发布 HUD: combo={combo_key} ranked={ranked_count} elapsed={ocr_elapsed}ms");
+            } else if hud_hidden_by_focus {
+                // 切回游戏前台时恢复已锁定的 HUD；稳定展示期间不重复 set_size/show，避免闪烁。
                 let _ = crate::service::position_hud_above_cards(
                     &app,
                     &frame.client_area,
                     &prepared.rects,
                 );
+                hud_hidden_by_focus = false;
+                tracing::debug!("切回游戏：恢复 HUD 显示");
             }
             tokio::time::sleep(Duration::from_millis(ACTIVE_POLL_MS)).await;
         } else {
             if displayed.is_some() {
                 miss_streak = miss_streak.saturating_add(1);
-                if miss_streak >= 2 {
+                if miss_streak >= 3 {
                     if let Some(prev) = displayed.take() {
+                        tracing::debug!("三选一消失：隐藏 HUD combo={}", prev.combo_key);
                         let cursor = cursor_screen_pos().or(prev.last_cursor);
                         if let Some(inferred) = infer_picked_from_cursor(&prev, cursor) {
                             state.picked.lock().unwrap().mark(&inferred);
@@ -257,7 +316,15 @@ async fn run_match_watcher(app: AppHandle) {
                     }
                     hide_hud(&app);
                     miss_streak = 0;
+                    retry_after_failure = false;
+                    hud_hidden_by_focus = false;
                 }
+            } else if !retry_after_failure {
+                // OCR 可能只是抓到了卡片入场/消失动画的瞬态帧：强制下一轮再试一次，避免差分门闸锁死在坏帧上。
+                retry_after_failure = true;
+                last_sig = None;
+            } else {
+                retry_after_failure = false;
             }
             tokio::time::sleep(Duration::from_millis(if displayed.is_some() {
                 ACTIVE_POLL_MS

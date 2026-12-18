@@ -60,14 +60,14 @@ pub fn set_auto_detect(
             &app,
             &state,
             "paused",
-            "自动识别已暂停（可按热键手动识卡）",
+            "自动识别已暂停，可按快捷键手动识别",
         );
     } else {
-        service::update_watcher_status(&app, &state, "idle", "后台守望中 · 等待进入海克斯大乱斗");
+        service::update_watcher_status(&app, &state, "idle", "后台待命，等待进入海克斯大乱斗");
     }
-    if let Ok(mut loaded) = load_config(&state.root) {
+    if let Ok(mut loaded) = load_config(&state.config_dir) {
         loaded.config.auto_detect = enabled;
-        let _ = save_config(&state.root, &loaded.config);
+        let _ = save_config(&state.config_dir, &loaded.config);
     }
     Ok(enabled)
 }
@@ -105,7 +105,7 @@ pub fn trigger_manual_analyze(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> {
-    let loaded = load_config(&state.root)?;
+    let loaded = load_config(&state.config_dir)?;
     Ok(build_settings_view(&loaded))
 }
 
@@ -115,17 +115,17 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     request: SaveSettingsRequest,
 ) -> Result<SettingsView, String> {
-    let existing = load_config(&state.root)?;
+    let existing = load_config(&state.config_dir)?;
     let config = apply_settings(&existing, &request)?;
     hotkeys::validate_hotkeys(&config.hotkeys)?;
-    save_config(&state.root, &config)?;
+    save_config(&state.config_dir, &config)?;
     state.auto_detect.store(config.auto_detect, Ordering::SeqCst);
     state.ai_cache.lock().unwrap().clear();
     *state.hotkeys.lock().unwrap() = config.hotkeys.clone();
     if let Err(error) = hotkeys::register_hotkeys(&app, &config.hotkeys) {
         return Err(format!("配置已保存，但热键注册失败：{error}"));
     }
-    let loaded = load_config(&state.root)?;
+    let loaded = load_config(&state.config_dir)?;
     Ok(build_settings_view(&loaded))
 }
 
@@ -133,7 +133,7 @@ pub async fn save_settings(
 pub async fn test_llm_connection(
     state: State<'_, AppState>,
 ) -> Result<TestConnectionResult, String> {
-    let loaded = load_config(&state.root)?;
+    let loaded = load_config(&state.config_dir)?;
     let resolved = match loaded.config.llm.resolve() {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -207,6 +207,26 @@ pub fn minimize_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn toggle_maximize_main_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(window) = service::main_window(&app) {
+        let maximized = window
+            .is_maximized()
+            .map_err(|error| format!("读取主窗状态失败：{error}"))?;
+        if maximized {
+            window
+                .unmaximize()
+                .map_err(|error| format!("还原主窗失败：{error}"))?;
+        } else {
+            window
+                .maximize()
+                .map_err(|error| format!("最大化主窗失败：{error}"))?;
+        }
+        return Ok(!maximized);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
     if let Some(window) = service::main_window(&app) {
         window
@@ -222,7 +242,7 @@ pub async fn save_hotkeys(
     state: State<'_, AppState>,
     hotkeys_input: HotkeyConfig,
 ) -> Result<HotkeyConfig, String> {
-    let mut loaded = load_config(&state.root)?;
+    let mut loaded = load_config(&state.config_dir)?;
     let next = HotkeyConfig {
         trigger_analyze: hotkeys_input.trigger_analyze.trim().to_string(),
         toggle_click_through: loaded.config.hotkeys.toggle_click_through.clone(),
@@ -230,7 +250,7 @@ pub async fn save_hotkeys(
     };
     hotkeys::validate_hotkeys(&next)?;
     loaded.config.hotkeys = next.clone();
-    save_config(&state.root, &loaded.config)?;
+    save_config(&state.config_dir, &loaded.config)?;
     *state.hotkeys.lock().unwrap() = next.clone();
     hotkeys::register_hotkeys(&app, &next)?;
     Ok(next)
@@ -249,7 +269,7 @@ pub async fn list_models(
         .map(str::to_string);
     let resolved_key = match input_key {
         Some(key) => key,
-        None => load_config(&state.root)
+        None => load_config(&state.config_dir)
             .ok()
             .and_then(|loaded| {
                 let target = request

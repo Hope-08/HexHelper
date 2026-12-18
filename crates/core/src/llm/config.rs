@@ -16,7 +16,7 @@ fn default_max_tokens() -> u32 {
 }
 
 fn default_hotkey_analyze() -> String {
-    "F8".to_string()
+    "Ctrl+F5".to_string()
 }
 
 fn default_hotkey_click_through() -> String {
@@ -214,6 +214,8 @@ mod tests {
         assert_eq!(config.llm.profiles["ollama_local"].protocol, Protocol::Ollama);
         for profile in config.llm.profiles.values() {
             assert_eq!(profile.max_tokens, 2048);
+            assert!(profile.base_url.is_empty());
+            assert!(profile.model.is_empty());
         }
         assert_eq!(
             config.llm.profiles["openai_responses_example"].reasoning_effort,

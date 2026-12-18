@@ -92,6 +92,8 @@ pub fn recognize_auto(
     bundle: &KnowledgeBundle,
 ) -> Result<AutoRecognizeResult, CaptureError> {
     let layout = LayoutConfig::load_for_resolution(layout_dir, frame.width(), frame.height())?;
+    let layout_exists =
+        crate::layout::layout_path(layout_dir, frame.width(), frame.height()).is_file();
     let fast_rec = recognize_layout(rec_engine, frame, &layout)?;
     let fast_slots = match_slots_to_bundle(bundle, &fast_rec);
     let fast_rects: Vec<PixelRect> = fast_rec.iter().map(|item| item.rect).collect();
@@ -115,9 +117,37 @@ pub fn recognize_auto(
         });
     };
 
+    // 已学习布局后以快路径结果为准：普通对局画面每帧都跑 DET+逐框 REC 会持续占满 CPU，
+    // 还可能在乱码文本凑齐 3 个模糊匹配时覆盖掉原本正确的布局。
+    if layout_exists {
+        return Ok(AutoRecognizeResult {
+            slots: fast_slots,
+            rects: fast_rects,
+            used_det: false,
+            auto_learned: false,
+        });
+    }
+
     let boxes = det.detect_center_boxes(frame)?;
-    let min_h = ((frame.height() as f64) * 0.014).round().max(12.0) as u32;
-    let max_h = ((frame.height() as f64) * 0.10).round().max(40.0) as u32;
+    let min_h = ((frame.height() as f64) * 0.017).round().max(16.0) as u32;
+    let max_h = ((frame.height() as f64) * 0.05).round().max(32.0) as u32;
+    let mut candidates: Vec<PixelRect> = boxes
+        .into_iter()
+        .filter(|rect| {
+            rect.height >= min_h
+                && rect.height <= max_h
+                && rect.width >= rect.height
+                && rect.width <= rect.height * 10
+        })
+        .collect();
+    // 海克斯标题位于画面约 40% 高度：优先识别标题带内候选框并限制 REC 次数，控制首帧学习耗时。
+    let title_band = frame.height() as f64 * 0.405;
+    candidates.sort_by(|a, b| {
+        let ca = (a.y as f64 + a.height as f64 / 2.0 - title_band).abs();
+        let cb = (b.y as f64 + b.height as f64 / 2.0 - title_band).abs();
+        ca.total_cmp(&cb)
+    });
+    candidates.truncate(16);
 
     struct DetHit {
         rect: PixelRect,
@@ -127,10 +157,7 @@ pub fn recognize_auto(
     }
 
     let mut det_hits: Vec<DetHit> = Vec::new();
-    for rect in boxes {
-        if rect.height < min_h || rect.height > max_h || rect.width < rect.height {
-            continue;
-        }
+    for rect in candidates {
         let Ok(crop) = rect.crop_from(frame) else {
             continue;
         };
@@ -197,14 +224,24 @@ pub fn recognize_auto(
         if max_y.saturating_sub(min_y) <= max_spread {
             let fw = frame.width() as f64;
             let fh = frame.height() as f64;
+            // 以检测到的标题中心定位槽位，但采用固定宽松裁剪框：避免按单次卡名长度保存的窄框
+            // 在换一批更长卡名时被裁断，导致每次三选一都退化到 DET 重扫并反复改写布局。
+            let slot_w = (fh * 0.22).min(fw);
+            let slot_h = (fh * 0.05).min(fh);
             let learned = LayoutConfig {
                 slots: det_hits
                     .iter()
-                    .map(|hit| NormRect {
-                        dx: (hit.rect.x as f64 - fw / 2.0) / fh,
-                        dy: (hit.rect.y as f64 - fh / 2.0) / fh,
-                        w: hit.rect.width as f64 / fh,
-                        h: hit.rect.height as f64 / fh,
+                    .map(|hit| {
+                        let title_cx = hit.rect.x as f64 + hit.rect.width as f64 / 2.0;
+                        let title_cy = hit.rect.y as f64 + hit.rect.height as f64 / 2.0;
+                        let x0 = (title_cx - slot_w / 2.0).clamp(0.0, (fw - slot_w).max(0.0));
+                        let y0 = (title_cy - slot_h / 2.0).clamp(0.0, (fh - slot_h).max(0.0));
+                        NormRect {
+                            dx: (x0 - fw / 2.0) / fh,
+                            dy: (y0 - fh / 2.0) / fh,
+                            w: slot_w / fh,
+                            h: slot_h / fh,
+                        }
                     })
                     .collect(),
             };
@@ -334,6 +371,27 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["无限循环往复", "珠光护手", "尤里卡"]);
         assert_eq!(matched[0].raw_text, "无限循环往复！");
+    }
+
+    #[test]
+    fn rec_and_det_engines_share_single_ort_environment() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/models/ocr");
+        let model = dir.join(crate::ocr::OCR_MODEL_FILE);
+        let det = dir.join(crate::ocr::OCR_DET_MODEL_FILE);
+        let dict = dir.join(crate::ocr::OCR_DICT_FILE);
+        if !model.exists() || !det.exists() || !dict.exists() {
+            eprintln!(
+                "跳过 ONNX REC/DET 共存测试：未找到 {} / {} / {}（先运行 cargo run -p hex-cli -- download-ocr）",
+                model.display(),
+                det.display(),
+                dict.display()
+            );
+            return;
+        }
+        let _rec = crate::ocr::OnnxOcrEngine::from_paths(&model, &dict)
+            .expect("load OCR engine");
+        let _det = crate::det::OnnxOcrDetEngine::from_path(&det)
+            .expect("load DET engine sharing the same ORT environment");
     }
 
     #[test]

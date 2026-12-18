@@ -88,7 +88,7 @@ function buildSummaryHtml(
 
     const body =
       segs.join('<span class="sum-dot">·</span>') ||
-      `<span class="sum-v">${esc(advice.pick)}综合收益最高</span>`;
+      `<span class="sum-v">${esc(advice.pick)}综合表现最好</span>`;
 
     return `${badge}<div class="sum-line">${body}</div>`;
   }
@@ -146,6 +146,18 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
   const gridEl = root.querySelector<HTMLDivElement>("#holo-grid")!;
   const divGlowEl = root.querySelector<HTMLSpanElement>("#div-glow")!;
   const summaryEl = root.querySelector<HTMLElement>("#hud-summary")!;
+
+  const HUD_BASE_WIDTH = 1080;
+  const HUD_BASE_HEIGHT = 114;
+  function fitViewport(): void {
+    const scale = Math.min(
+      window.innerWidth / HUD_BASE_WIDTH,
+      window.innerHeight / HUD_BASE_HEIGHT,
+    );
+    scalerEl.style.transform = `scale(${scale})`;
+  }
+  fitViewport();
+  window.addEventListener("resize", fitViewport);
 
   function renderSlots(changedMask: boolean[]): void {
     if (!fast) return;
@@ -227,9 +239,7 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   await listen<FastLayerPayload>(eventNames.hudFast, (event) => {
     const payload = event.payload;
-    const scale =
-      Number.isFinite(payload.hud_scale) && payload.hud_scale > 0.2 ? payload.hud_scale : 1.0;
-    scalerEl.style.transform = `scale(${scale})`;
+    fitViewport();
 
     const nextSlots = alignThreeSlots(payload);
     const nextIds = nextSlots.map((item) => item?.augment_id ?? null);

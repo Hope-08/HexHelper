@@ -83,27 +83,28 @@ HexHelper 0.1.0 绿色便携版 使用说明
    - 弹出三选一卡片时，局内全息顶条自动对齐到三张卡正上方；点刷新自动重算；选完自动隐身。
    - 局内悬浮条永久鼠标穿透、永不抢焦点，不挡点卡；切出游戏瞬间自动隐藏。
 
-4. 选配 AI 选卡顾问
-   - 不填 API 密钥时，自动使用本地大数据胜率与战术摘要兜底，绝不报错。
-   - 填写密钥后（支持 OpenAI 兼容 / OpenAI 新版 / Claude / Gemini / Ollama），
+4. 选配 AI 建议
+   - 不配置或关闭 AI 时，自动使用本地大数据胜率与战术摘要兜底，绝不报错。
+   - 在界面填写接口地址、API 密钥和模型后（支持 OpenAI 兼容 / OpenAI 新版 / Claude / Gemini / Ollama），
      异步叠加阵容联动、敌方针对与出装变阵建议。
-   - 配置按 config.local.json > config.json > config.example.json 读取；绝不修改 config.example.json。
+   - 配置保存在用户目录 %APPDATA%\HexHelper\config.json（若存在 config.local.json 则优先），
+     重新打包或升级便携目录不会丢失，也无需随便携目录拷贝。
 
 5. 兜底快捷键（可在主控窗点击输入框直接按键录制）
-   - F8   手动强刷识卡
-   - F10  紧急隐藏 / 显示悬浮条
+   - Ctrl+F5  手动强刷识卡
+   - F10      紧急隐藏 / 显示悬浮条
 
 6. 安全与隐私
    - 仅使用官方只读局内接口 (127.0.0.1:2999)、只读 LCU GET 与外部窗口截屏，零内存读写、零注入。
-   - config.local.json / config.json 可能包含 API 密钥，请勿分享或重新打包。
+   - 配置文件保存在用户目录，便携目录本身不包含密钥。
 "@
 $readmePath = Join-Path $outDir "使用说明.txt"
 [System.IO.File]::WriteAllText($readmePath, $readme, [System.Text.UTF8Encoding]::new($true))
 
-$forbidden = Join-Path $outDir "config.local.json"
-if (Test-Path $forbidden) {
-    Remove-Item -Force $forbidden
-    throw "检测到不应打包的 config.local.json，已中止"
+foreach ($configName in @("config.local.json", "config.json")) {
+    if (Test-Path (Join-Path $outDir $configName)) {
+        throw "检测到不应打包的 $configName，已中止"
+    }
 }
 
 Write-Host "便携目录已生成: $outDir"
@@ -111,4 +112,4 @@ Get-ChildItem -Path $outDir -Recurse -File | Sort-Object FullName | ForEach-Obje
     $rel = $_.FullName.Substring($outDir.Length + 1)
     Write-Host ("  - {0} ({1:N1} MB)" -f $rel, ($_.Length / 1MB))
 }
-Write-Host "请将整个目录拷贝到目标电脑运行；不要附带 config.local.json。"
+Write-Host "请将整个目录拷贝到目标电脑运行；用户配置保存在 %APPDATA%\HexHelper，不随目录分发。"

@@ -7,11 +7,12 @@ use hexhelper_capture::{OnnxOcrDetEngine, OnnxOcrEngine};
 use hexhelper_core::{load_bundle, AdviceResponse, HotkeyConfig, KnowledgeBundle};
 
 use crate::analysis::{AnalysisGate, PickedTracker, WatcherStatusPayload};
-use crate::portable::{detect_portable_root, load_config};
+use crate::portable::{detect_portable_root, load_config, migrate_legacy_config, user_config_dir};
 
 #[derive(Clone)]
 pub struct AppState {
     pub root: PathBuf,
+    pub config_dir: PathBuf,
     pub dev_fallback: bool,
     pub bundle_path: PathBuf,
     pub layout_dir: PathBuf,
@@ -34,10 +35,12 @@ impl AppState {
     pub fn new() -> Self {
         let portable = detect_portable_root();
         let root = portable.root;
+        let config_dir = user_config_dir();
+        migrate_legacy_config(&root, &config_dir).expect("迁移旧配置到用户配置目录失败");
         let bundle_path = root.join("data").join("cache").join("knowledge_bundle.json");
         let layout_dir = root.join("data");
         let ocr_dir = root.join("data").join("models").join("ocr");
-        let loaded_cfg = load_config(&root).ok().map(|item| item.config);
+        let loaded_cfg = load_config(&config_dir).ok().map(|item| item.config);
         let hotkeys = loaded_cfg
             .as_ref()
             .map(|cfg| cfg.hotkeys.clone())
@@ -46,15 +49,16 @@ impl AppState {
         let initial_status = WatcherStatusPayload {
             state: if auto_detect { "idle" } else { "paused" }.to_string(),
             label: if auto_detect {
-                "后台守望中 · 等待进入海克斯大乱斗"
+                "后台待命，等待进入海克斯大乱斗"
             } else {
-                "自动识别已暂停（仍可按热键手动识卡）"
+                "自动识别已暂停，可按快捷键手动识别"
             }
             .to_string(),
             auto_detect,
         };
         let state = Self {
             root,
+            config_dir,
             dev_fallback: portable.dev_fallback,
             bundle_path,
             layout_dir,
@@ -85,7 +89,7 @@ impl AppState {
             Err(error) => {
                 *self.bundle.write().unwrap() = None;
                 *self.bundle_error.lock().unwrap() = Some(format!(
-                    "胜率库尚未就绪：{error}，正在自动联网更新。"
+                    "大数据尚未就绪：{error}，正在自动联网更新。"
                 ));
             }
         }
@@ -96,11 +100,15 @@ impl AppState {
         *self.bundle_error.lock().unwrap() = None;
     }
 
+    pub fn set_bundle_error(&self, message: String) {
+        *self.bundle_error.lock().unwrap() = Some(message);
+    }
+
     pub fn current_bundle(&self) -> Option<Arc<KnowledgeBundle>> {
         self.bundle.read().unwrap().clone()
     }
 
     pub fn config_save_path(&self) -> PathBuf {
-        crate::portable::config_save_path(&self.root)
+        crate::portable::config_save_path(&self.config_dir)
     }
 }

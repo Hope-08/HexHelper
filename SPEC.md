@@ -36,7 +36,7 @@
 HexHelper/
 ├── Cargo.toml                  # Workspace 根配置
 ├── SPEC.md                     # 本规格书
-├── config.example.json         # 配置模板（便携模式下读同级 config.json）
+├── config.example.json         # 配置模板（用户配置保存在 %APPDATA%\HexHelper\，首次使用时复制便携目录旧配置）
 ├── crates/
 │   ├── core/                   # 纯业务逻辑：数据同步、Wilson排序、阵容摘要、多协议LLM、坐标计算
 │   ├── lol-api/                # 只读 LCU + 127.0.0.1:2999 + 离线 Fixture 回放源
@@ -46,7 +46,7 @@ HexHelper/
 │   └── overlay/                # Tauri v2 源计划双窗口应用：主控台（1080p 基准 780×622，按显示器逻辑高度等比缩放 + 系统托盘 + 单实例）+ 局内永久穿透 HUD（1080×114）
 ├── scripts/
 │   ├── generate-icons.mjs      # 生成 Tauri 应用图标资源
-│   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（内置 det+rec OCR 与初始胜率库种子，严禁包含 config.local.json）
+│   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（内置 det+rec OCR 与初始胜率库种子，严禁包含 config.local.json / config.json）
 ├── fixtures/                   # 开发机离线回放样本（多分辨率截图 + allgamedata.json）
 └── data/                       # 运行时便携数据目录（与 exe 同级）
 ```
@@ -88,26 +88,26 @@ HexHelper/
     "profiles": {
       "default": {
         "protocol": "openai_chat",
-        "base_url": "https://api.deepseek.com/v1",
+        "base_url": "",
         "api_key": "",
-        "model": "deepseek-chat",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
       "openai_responses_example": {
         "protocol": "openai_responses",
-        "base_url": "https://api.openai.com/v1",
+        "base_url": "",
         "api_key": "",
-        "model": "gpt-4.1-mini",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {},
         "reasoning_effort": "low"
       },
       "anthropic_example": {
         "protocol": "anthropic",
-        "base_url": "https://api.anthropic.com",
+        "base_url": "",
         "api_key": "",
-        "model": "claude-3-5-haiku-latest",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
@@ -115,15 +115,15 @@ HexHelper/
         "protocol": "gemini",
         "base_url": "",
         "api_key": "",
-        "model": "gemini-2.5-flash",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       },
       "ollama_local": {
         "protocol": "ollama",
-        "base_url": "http://127.0.0.1:11434",
+        "base_url": "",
         "api_key": "",
-        "model": "qwen2.5:7b",
+        "model": "",
         "max_tokens": 2048,
         "extra_headers": {}
       }
@@ -193,4 +193,4 @@ HexHelper/
 - **双窗口 + 系统托盘 + 单实例**：拆分为独立的 `main` 桌面主控台（1080p 基准 `780×622`，启动时按显示器逻辑高度 / 1080 等比缩放并居中，缩放系数夹紧在 `1.0–2.0`（1080p 及以下保持 `780×622` 原尺寸，2K/4K 等比放大）；跨显示器移动或 DPI 变化时在拖动停止 180ms 后按新显示器重新缩放并夹紧在屏幕内，固定尺寸不可拖拽；无边框自定义标题栏，点 × 缩进系统托盘，Named Mutex 防双开）与 `hud` 局内悬浮条（永久 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`，永不抢焦点、取消 `F9` 穿透热键，仅保留手动强刷识卡与紧急显隐 2 个兜底热键）。
 - **窗口 A（`1080×114` 局内全息顶条）**：1080p 基准定位 `(420, 70)`，底边 `184px` 避开游戏三张海克斯卡顶边与顶部倒计时，按 `s = clientH / 1080` 等比缩放适配 1080p / 2K / 21:9 / 4K 与 Windows DPI；保留 45° 银边切角、`HERO PICK` 星爆激光束、单主角 `S · 首推` 与底栏单行 AI/大数据结论；底板为约 72% 不透明的磨砂玻璃（`backdrop-filter`）叠极淡微网格，三张子卡与 `AI 首推` 胶囊统一为 45° 斜切，不叠加背景图以免干扰游戏画面。
 - **窗口 B（1080p 基准 `780×622` 源计划机甲主控台）**：按当前显示器逻辑高度等比缩放（前端 `780×622` 画板 `transform: scale`，跨屏/DPI 变化后自动重算），2K/4K 等比放大、1080p 及以下保持缩放 `1` 以原生清晰渲染；移除红框校准页、离线回放页、已选海克斯编辑器、OCR 下载按钮与 AI 高级滑块/多方案标签；内嵌三套官方源计划原画（**源计划：净化** 薇恩霓虹紫 / **源计划：林** 易橙红 / **源计划：联合** 艾希冰青蓝），支持 `appearance: base-select` 暗黑原生下拉、原生协议名与纯 `reasoning_effort` 参数值，以及按「协议 → 地址 → 密钥 → 模型下拉」流程排列的 5 协议 `/models` 拉取与过滤。
-- **验收标准**：`pnpm --dir apps/overlay build`、`cargo test --workspace`（74/74 通过）、Release 构建与 `scripts/package-portable.ps1`（预置 `det+rec+dict` 与初始 `knowledge_bundle.json`，不含 `config.local.json`）全部通过。
+- **验收标准**：`pnpm --dir apps/overlay build`、`cargo test --workspace`（74/74 通过）、Release 构建与 `scripts/package-portable.ps1`（预置 `det+rec+dict` 与初始 `knowledge_bundle.json`，不含 `config.local.json` / `config.json`）全部通过。

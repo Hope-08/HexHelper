@@ -45,27 +45,52 @@ pub fn detect_portable_root() -> PortableRoot {
     resolve_portable_root(&exe_dir, &repo_root)
 }
 
-pub fn config_read_candidates(root: &Path) -> [PathBuf; 3] {
+pub fn config_read_candidates(config_dir: &Path) -> [PathBuf; 2] {
     [
-        root.join(CONFIG_LOCAL_FILE),
-        root.join(CONFIG_FILE),
-        root.join(CONFIG_EXAMPLE_FILE),
+        config_dir.join(CONFIG_LOCAL_FILE),
+        config_dir.join(CONFIG_FILE),
     ]
 }
 
-pub fn pick_config_read_path(root: &Path) -> Option<PathBuf> {
-    config_read_candidates(root)
+pub fn pick_config_read_path(config_dir: &Path) -> Option<PathBuf> {
+    config_read_candidates(config_dir)
         .into_iter()
         .find(|path| path.is_file())
 }
 
-/// 界面保存默认写入便携目录的 config.local.json（若已存在）或 config.json，绝不改动 config.example.json。
-pub fn config_save_path(root: &Path) -> PathBuf {
-    let local = root.join(CONFIG_LOCAL_FILE);
+/// 用户配置目录：%APPDATA%\HexHelper，与便携目录解耦，重新打包或升级不会丢失配置。
+pub fn user_config_dir() -> PathBuf {
+    let appdata = std::env::var_os("APPDATA")
+        .expect("APPDATA 环境变量未设置，无法定位用户配置目录");
+    PathBuf::from(appdata).join("HexHelper")
+}
+
+/// 首次切换到用户配置目录时，把便携目录里的旧配置复制过去（不覆盖已有用户配置）。
+pub fn migrate_legacy_config(portable_root: &Path, config_dir: &Path) -> Result<(), String> {
+    if pick_config_read_path(config_dir).is_some() {
+        return Ok(());
+    }
+    for name in [CONFIG_LOCAL_FILE, CONFIG_FILE] {
+        let legacy = portable_root.join(name);
+        if legacy.is_file() {
+            std::fs::create_dir_all(config_dir).map_err(|error| {
+                format!("创建配置目录 {} 失败: {error}", config_dir.display())
+            })?;
+            std::fs::copy(&legacy, config_dir.join(name))
+                .map_err(|error| format!("迁移旧配置 {} 失败: {error}", legacy.display()))?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// 界面保存默认写入用户配置目录的 config.local.json（若已存在）或 config.json，绝不改动 config.example.json。
+pub fn config_save_path(config_dir: &Path) -> PathBuf {
+    let local = config_dir.join(CONFIG_LOCAL_FILE);
     if local.is_file() {
         local
     } else {
-        root.join(CONFIG_FILE)
+        config_dir.join(CONFIG_FILE)
     }
 }
 
@@ -77,9 +102,9 @@ pub struct LoadedConfig {
     pub save_path: PathBuf,
 }
 
-pub fn load_config(root: &Path) -> Result<LoadedConfig, String> {
-    let save_path = config_save_path(root);
-    if let Some(path) = pick_config_read_path(root) {
+pub fn load_config(config_dir: &Path) -> Result<LoadedConfig, String> {
+    let save_path = config_save_path(config_dir);
+    if let Some(path) = pick_config_read_path(config_dir) {
         let config = AppConfig::load(&path)
             .map_err(|error| format!("读取配置 {} 失败: {error}", path.display()))?;
         let source = path
@@ -104,8 +129,8 @@ pub fn load_config(root: &Path) -> Result<LoadedConfig, String> {
     }
 }
 
-pub fn save_config(root: &Path, config: &AppConfig) -> Result<PathBuf, String> {
-    let path = config_save_path(root);
+pub fn save_config(config_dir: &Path, config: &AppConfig) -> Result<PathBuf, String> {
+    let path = config_save_path(config_dir);
     if path.file_name().is_some_and(|name| name == CONFIG_EXAMPLE_FILE) {
         return Err("拒绝写入 config.example.json 配置模板".to_string());
     }
@@ -190,40 +215,64 @@ mod tests {
     }
 
     #[test]
-    fn config_priority_local_over_json_over_example_and_never_touches_example() {
-        let root = temp_root("config");
+    fn config_priority_local_over_json_over_embedded_default_and_never_touches_example() {
+        let config_dir = temp_root("config");
         let example_text = "{\"llm\":{\"active_profile\":\"example\",\"profiles\":{\"example\":{\"protocol\":\"openai_chat\",\"model\":\"m\",\"api_key\":\"\"}}}}\n";
-        std::fs::write(root.join(CONFIG_EXAMPLE_FILE), example_text).unwrap();
+        std::fs::write(config_dir.join(CONFIG_EXAMPLE_FILE), example_text).unwrap();
 
-        let loaded = load_config(&root).unwrap();
-        assert_eq!(loaded.source, CONFIG_EXAMPLE_FILE);
-        assert_eq!(loaded.save_path, root.join(CONFIG_FILE));
-        assert_eq!(loaded.config.llm.active_profile, "example");
+        let loaded = load_config(&config_dir).unwrap();
+        assert_eq!(loaded.source, "内置模板");
+        assert_eq!(loaded.save_path, config_dir.join(CONFIG_FILE));
+        assert_eq!(loaded.config.llm.active_profile, "default");
 
         let json_text = "{\"llm\":{\"active_profile\":\"json\",\"profiles\":{\"json\":{\"protocol\":\"ollama\",\"model\":\"m\",\"api_key\":\"\"}}}}\n";
-        std::fs::write(root.join(CONFIG_FILE), json_text).unwrap();
-        let loaded = load_config(&root).unwrap();
+        std::fs::write(config_dir.join(CONFIG_FILE), json_text).unwrap();
+        let loaded = load_config(&config_dir).unwrap();
         assert_eq!(loaded.source, CONFIG_FILE);
-        assert_eq!(loaded.save_path, root.join(CONFIG_FILE));
+        assert_eq!(loaded.save_path, config_dir.join(CONFIG_FILE));
         assert_eq!(loaded.config.llm.active_profile, "json");
 
         let local_text = "{\"llm\":{\"active_profile\":\"local\",\"profiles\":{\"local\":{\"protocol\":\"anthropic\",\"model\":\"m\",\"api_key\":\"secret-key-123456\"}}}}\n";
-        std::fs::write(root.join(CONFIG_LOCAL_FILE), local_text).unwrap();
-        let loaded = load_config(&root).unwrap();
+        std::fs::write(config_dir.join(CONFIG_LOCAL_FILE), local_text).unwrap();
+        let loaded = load_config(&config_dir).unwrap();
         assert_eq!(loaded.source, CONFIG_LOCAL_FILE);
-        assert_eq!(loaded.save_path, root.join(CONFIG_LOCAL_FILE));
+        assert_eq!(loaded.save_path, config_dir.join(CONFIG_LOCAL_FILE));
         assert_eq!(loaded.config.llm.active_profile, "local");
 
-        let saved = save_config(&root, &loaded.config).unwrap();
-        assert_eq!(saved, root.join(CONFIG_LOCAL_FILE));
-        assert_eq!(std::fs::read_to_string(root.join(CONFIG_EXAMPLE_FILE)).unwrap(), example_text);
-        let reloaded = load_config(&root).unwrap();
+        let saved = save_config(&config_dir, &loaded.config).unwrap();
+        assert_eq!(saved, config_dir.join(CONFIG_LOCAL_FILE));
+        assert_eq!(std::fs::read_to_string(config_dir.join(CONFIG_EXAMPLE_FILE)).unwrap(), example_text);
+        let reloaded = load_config(&config_dir).unwrap();
         assert_eq!(reloaded.config.llm.active_profile, "local");
-        assert_eq!(reloaded.config.hotkeys.trigger_analyze, "F8");
+        assert_eq!(reloaded.config.hotkeys.trigger_analyze, "Ctrl+F5");
         assert_eq!(reloaded.config.hotkeys.toggle_click_through, "F9");
         assert_eq!(reloaded.config.hotkeys.toggle_visibility, "F10");
 
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[test]
+    fn migrates_legacy_portable_config_once_without_overwriting_user_config() {
+        let portable_dir = temp_root("legacy-portable");
+        let config_dir = temp_root("legacy-user-config");
+        let legacy_text = "{\"llm\":{\"active_profile\":\"legacy\",\"profiles\":{\"legacy\":{\"protocol\":\"anthropic\",\"model\":\"m\",\"api_key\":\"secret-key-123456\"}}}}\n";
+        std::fs::write(portable_dir.join(CONFIG_FILE), legacy_text).unwrap();
+
+        migrate_legacy_config(&portable_dir, &config_dir).unwrap();
+        let migrated = load_config(&config_dir).unwrap();
+        assert_eq!(migrated.source, CONFIG_FILE);
+        assert_eq!(migrated.save_path, config_dir.join(CONFIG_FILE));
+        assert_eq!(migrated.config.llm.active_profile, "legacy");
+        assert_eq!(migrated.config.llm.profiles["legacy"].api_key, "secret-key-123456");
+
+        let user_text = "{\"llm\":{\"active_profile\":\"user\",\"profiles\":{\"user\":{\"protocol\":\"ollama\",\"model\":\"m\",\"api_key\":\"\"}}}}\n";
+        std::fs::write(config_dir.join(CONFIG_LOCAL_FILE), user_text).unwrap();
+        migrate_legacy_config(&portable_dir, &config_dir).unwrap();
+        assert_eq!(load_config(&config_dir).unwrap().source, CONFIG_LOCAL_FILE);
+        assert_eq!(load_config(&config_dir).unwrap().config.llm.active_profile, "user");
+
+        let _ = std::fs::remove_dir_all(&portable_dir);
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 
     #[test]
