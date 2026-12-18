@@ -17,7 +17,9 @@ use hexhelper_lol_api::{
 };
 use image::RgbaImage;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow,
+};
 
 use crate::analysis::{
     plan_smart_layer, AppNoticePayload, FastHeroView, FastLayerPayload, OcrSlotView,
@@ -30,6 +32,10 @@ use crate::win32_ext::{configure_hud_window_no_activate, show_hud_no_activate};
 pub const HUD_BASE_WIDTH: f64 = 1080.0;
 pub const HUD_BASE_HEIGHT: f64 = 114.0;
 pub const HUD_BASE_TOP_Y: f64 = 70.0;
+pub const MAIN_BASE_WIDTH: f64 = 780.0;
+pub const MAIN_BASE_HEIGHT: f64 = 622.0;
+pub const MAIN_MIN_SCALE: f64 = 1.0;
+pub const MAIN_MAX_SCALE: f64 = 2.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusView {
@@ -145,6 +151,98 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+/// 按显示器逻辑高度相对 1080p 等比缩放主控台：1080p 及以下保持 1.0（780×622 原生尺寸），2K/4K 等比放大。
+pub fn compute_main_scale(physical_height: u32, dpi_scale: f64) -> f64 {
+    let safe_dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let logical_height = physical_height as f64 / safe_dpi;
+    (logical_height / 1080.0).clamp(MAIN_MIN_SCALE, MAIN_MAX_SCALE)
+}
+
+pub type MainMonitorKey = (u32, u32, u32);
+
+fn main_monitor(window: &WebviewWindow) -> Option<tauri::Monitor> {
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+}
+
+fn monitor_key(monitor: &tauri::Monitor) -> MainMonitorKey {
+    (
+        monitor.size().width,
+        monitor.size().height,
+        (monitor.scale_factor() * 1000.0).round() as u32,
+    )
+}
+
+fn outer_size_offsets(window: &WebviewWindow) -> (i32, i32) {
+    match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            outer.width.saturating_sub(inner.width) as i32,
+            outer.height.saturating_sub(inner.height) as i32,
+        ),
+        _ => (0, 0),
+    }
+}
+
+/// 主控台当前所在显示器（宽度、高度、DPI×1000），用于判断跨屏移动是否需要重新适配。
+pub fn main_monitor_key(app: &AppHandle) -> Option<MainMonitorKey> {
+    let window = main_window(app)?;
+    main_monitor(&window).map(|monitor| monitor_key(&monitor))
+}
+
+/// 按所在/主显示器分辨率设置主控台窗口尺寸并居中。
+pub fn apply_main_window_scale(app: &AppHandle) {
+    let Some(window) = main_window(app) else {
+        return;
+    };
+    let Some(monitor) = main_monitor(&window) else {
+        return;
+    };
+    let dpi = monitor.scale_factor();
+    let scale = compute_main_scale(monitor.size().height, dpi);
+    let (offset_w, offset_h) = outer_size_offsets(&window);
+    let phys_w = (MAIN_BASE_WIDTH * scale * dpi).round() as i32;
+    let phys_h = (MAIN_BASE_HEIGHT * scale * dpi).round() as i32;
+    let outer_w = phys_w + offset_w;
+    let outer_h = phys_h + offset_h;
+    let _ = window.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+    let x = monitor.position().x + ((monitor.size().width as i32 - outer_w) / 2);
+    let y = monitor.position().y + ((monitor.size().height as i32 - outer_h) / 2);
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+/// 主控台跨显示器移动或 DPI 变化后，按新显示器重新等比缩放并把窗口夹在当前显示器范围内。
+pub fn refit_main_window_to_monitor(app: &AppHandle) -> Option<MainMonitorKey> {
+    let window = main_window(app)?;
+    let monitor = main_monitor(&window)?;
+    let dpi = monitor.scale_factor();
+    let scale = compute_main_scale(monitor.size().height, dpi);
+    let (offset_w, offset_h) = outer_size_offsets(&window);
+    let phys_w = (MAIN_BASE_WIDTH * scale * dpi).round() as i32;
+    let phys_h = (MAIN_BASE_HEIGHT * scale * dpi).round() as i32;
+    let outer_w = phys_w + offset_w;
+    let outer_h = phys_h + offset_h;
+    let mon_x = monitor.position().x;
+    let mon_y = monitor.position().y;
+    let mon_w = monitor.size().width as i32;
+    let mon_h = monitor.size().height as i32;
+    let (mut x, mut y) = window
+        .outer_position()
+        .map(|position| (position.x, position.y))
+        .unwrap_or((mon_x + (mon_w - outer_w) / 2, mon_y + (mon_h - outer_h) / 2));
+    x = x.clamp(mon_x, (mon_x + mon_w - outer_w).max(mon_x));
+    y = y.clamp(mon_y, (mon_y + mon_h - outer_h).max(mon_y));
+    let _ = window.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    Some(monitor_key(&monitor))
 }
 
 pub fn hide_hud(app: &AppHandle) {
@@ -955,6 +1053,21 @@ mod tests {
         let (w, h, x, y, s) = compute_hud_geometry(&make(3840, 2160), 1.5);
         assert_eq!((w, h, x, y), (2160, 228, 840, 140));
         assert!((s - (2160.0 / 1.5 / 1080.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scales_main_console_by_monitor_logical_height() {
+        // 1080p 100% 为基准，低于 1080p 逻辑高度不再缩小
+        assert!((compute_main_scale(1080, 1.0) - 1.0).abs() < 1e-6);
+        assert!((compute_main_scale(1920, 2.0) - 1.0).abs() < 1e-6);
+        assert!((compute_main_scale(768, 1.0) - MAIN_MIN_SCALE).abs() < 1e-6);
+        // 2K 100% 与 2K 125% 都按逻辑高度计算
+        assert!((compute_main_scale(1440, 1.0) - (1440.0 / 1080.0)).abs() < 1e-6);
+        assert!((compute_main_scale(1440, 1.25) - (1152.0 / 1080.0)).abs() < 1e-6);
+        // 4K 150% 的逻辑高度等同 2K
+        assert!((compute_main_scale(2160, 1.5) - (1440.0 / 1080.0)).abs() < 1e-6);
+        // 超高分屏夹到上限
+        assert!((compute_main_scale(4320, 1.0) - MAIN_MAX_SCALE).abs() < 1e-6);
     }
 
     #[test]

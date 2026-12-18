@@ -74,15 +74,43 @@ pub fn run() {
         .plugin(shortcut_plugin)
         .setup(move |app| {
             service::init_hud_window(app.handle());
+            service::apply_main_window_scale(app.handle());
 
-            // 点主控窗右上角关闭按钮默认缩进系统托盘，保持后台自动守望。
+            // 点主控窗右上角关闭按钮默认缩进系统托盘；跨显示器移动时，等拖动停止后再按新屏幕重新适配。
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let (move_tx, move_rx) = std::sync::mpsc::channel::<()>();
+                let app_handle = app.handle().clone();
+                let mut last_monitor = service::main_monitor_key(app.handle());
+                std::thread::spawn(move || {
+                    let mut pending = false;
+                    loop {
+                        match move_rx.recv_timeout(std::time::Duration::from_millis(180)) {
+                            Ok(()) => pending = true,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if !pending {
+                                    continue;
+                                }
+                                pending = false;
+                                let current = service::main_monitor_key(&app_handle);
+                                if current.is_some() && current != last_monitor {
+                                    last_monitor = service::refit_main_window_to_monitor(&app_handle)
+                                        .or(current);
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = win_clone.hide();
                     }
+                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        let _ = move_tx.send(());
+                    }
+                    _ => {}
                 });
             }
 

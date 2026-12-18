@@ -527,12 +527,22 @@ body[data-window-role="hud"] #app {
 }
 
 /* ==========================================================================
-   2. 窗口 B：780×616 源计划（PROJECT）机甲装甲主控台
+   2. 窗口 B：780×622 源计划（PROJECT）机甲装甲主控台（按显示器分辨率等比缩放）
    ========================================================================== */
 
 body[data-window-role="control"] {
   background: #06060c;
   overflow: hidden;
+}
+
+body[data-window-role="control"] #app {
+  overflow: hidden;
+}
+
+.control-stage-scaler {
+  width: 780px;
+  height: 622px;
+  transform-origin: top left;
 }
 
 .win-shell {

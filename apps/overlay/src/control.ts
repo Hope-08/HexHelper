@@ -208,7 +208,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   const fetchedModels = new Map<string, string[]>();
 
   root.innerHTML = `
-    <div class="win-shell">
+    <div class="control-stage-scaler" id="control-scaler">
+      <div class="win-shell">
       <div class="chassis-splash" aria-hidden="true">
         <div class="splash-layer splash-eclipse"></div>
         <div class="splash-layer splash-pyre"></div>
@@ -253,7 +254,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
               </div>
               <div class="brand-meta">
                 <div class="brand-title-line">
-                  <span class="brand-name">HEXHELPER</span>
+                  <span class="brand-name">HexHelper</span>
                   <span id="patch-badge" class="patch-chip"></span>
                 </div>
                 <span id="watcher-pill" class="watcher-pill">
@@ -337,8 +338,20 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           </div>
         </section>
       </div>
+      </div>
     </div>
   `;
+
+  const controlScalerEl = requireElement<HTMLDivElement>("#control-scaler", root);
+  function fitControlScale(): void {
+    const baseWidth = controlScalerEl.offsetWidth;
+    const baseHeight = controlScalerEl.offsetHeight;
+    if (baseWidth <= 0 || baseHeight <= 0) return;
+    const scale = Math.min(window.innerWidth / baseWidth, window.innerHeight / baseHeight);
+    controlScalerEl.style.transform = Math.abs(scale - 1) < 0.001 ? "none" : `scale(${scale})`;
+  }
+  fitControlScale();
+  window.addEventListener("resize", fitControlScale);
 
   const winMinBtn = requireElement<HTMLButtonElement>("#btn-win-min", root);
   const winCloseBtn = requireElement<HTMLButtonElement>("#btn-win-close", root);
