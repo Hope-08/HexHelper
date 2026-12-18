@@ -401,6 +401,15 @@ body[data-window-role="hud"] #app {
   color: var(--text-muted);
 }
 
+.card-wr.shard-wr,
+.holo-card.is-hero .card-wr.shard-wr {
+  font-family: inherit;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(203, 213, 225, 0.86);
+}
+
 /* 中间分界线 6px：首推正下方局部单主色辉光 */
 .holo-divider {
   position: relative;

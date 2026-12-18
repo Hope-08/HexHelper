@@ -48,6 +48,7 @@ async fn live_client_gets_allgamedata_and_parses_context() {
     let context = source.fetch_state().await.expect("fetch live state");
     assert_eq!(context.source, "live_client");
     assert_eq!(context.phase, "InProgress");
+    assert_eq!(context.level, 11);
     assert_eq!(context.hero.as_deref(), Some("拉克丝"));
     assert_eq!(
         context.enemies,
@@ -290,6 +291,7 @@ async fn fixture_source_loads_standard_sample_offline() {
     let context = source.fetch_state().await.expect("load fixture");
     assert_eq!(context.source, "fixture");
     assert_eq!(context.phase, "InProgress");
+    assert_eq!(context.level, 11);
     assert_eq!(context.hero.as_deref(), Some("拉克丝"));
     assert_eq!(
         context.enemies,

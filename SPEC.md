@@ -19,7 +19,7 @@
 - 允许的交互仅限：
   1. 只读本机 LCU API（读取 `lockfile` 鉴权，仅 GET 请求）；
   2. 只读 Riot 官方局内接口 `https://127.0.0.1:2999/liveclientdata/allgamedata`；
-  3. 外部窗口截屏（Windows Graphics Capture / DXGI）与独立透明置顶鼠标穿透悬浮窗。
+  3. 外部窗口截屏（GDI BitBlt 标题带/整帧，失败时回退 Windows Graphics Capture）与独立透明置顶鼠标穿透悬浮窗。
 
 ---
 
@@ -29,7 +29,7 @@
 - **核心引擎**：Rust (Edition 2021/2024), `tokio`, `reqwest`, `serde`, `serde_json`, `thiserror`, `tracing`
 - **桌面壳**：Tauri v2（Rust 后端 + 极轻 TypeScript/HTML 前端，绿色便携运行）
 - **多协议 LLM SDK**：以 **`genai`** crate 为核心统一路由（支持 OpenAI Chat、Anthropic Messages、Google Gemini、DeepSeek、Ollama 及任意自定义 `base_url` 中转站），并补齐 **OpenAI Responses API** 协议适配器，确保覆盖市面上全部主流模型协议。
-- **局内识别**：`windows` crate（PerMonitorV2 DPI 感知 + Win32 客户区获取）+ DXGI 截屏 + `ort`（ONNX Runtime 本地运行轻量 PP-OCRv4/RapidOCR 中文模型，避免依赖游戏机 Windows 系统语言包）。
+- **局内识别**：`windows` crate（PerMonitorV2 DPI 感知 + Win32 客户区获取）+ GDI BitBlt 标题带截屏（失败回退 WGC）+ `ort`（ONNX Runtime 本地运行轻量 PP-OCRv4/RapidOCR 中文模型，避免依赖游戏机 Windows 系统语言包）。
 
 ### 2.2 Cargo Workspace 结构
 ```text
@@ -40,7 +40,7 @@ HexHelper/
 ├── crates/
 │   ├── core/                   # 纯业务逻辑：数据同步、Wilson排序、阵容摘要、多协议LLM、坐标计算
 │   ├── lol-api/                # 只读 LCU + 127.0.0.1:2999 + 离线 Fixture 回放源
-│   └── capture/                # Windows DPI感知 + DXGI 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
+│   └── capture/                # Windows DPI感知 + GDI/WGC 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
 ├── apps/
 │   ├── cli/                    # 开发机测试与数据同步 CLI（无需开 LOL 即可全链路验证）
 │   └── overlay/                # Tauri v2 源计划双窗口应用：主控台（1080p 基准 780×622，按显示器逻辑高度等比缩放 + 系统托盘 + 单实例）+ 局内永久穿透 HUD（1080×114）
@@ -84,7 +84,7 @@ HexHelper/
   "llm": {
     "enabled": true,
     "active_profile": "default",
-    "timeout_ms": 4000,
+    "timeout_ms": 15000,
     "profiles": {
       "default": {
         "protocol": "openai_chat",
@@ -159,9 +159,9 @@ HexHelper/
   - `x = W / 2.0 + dx_norm * H`
   - `y = H / 2.0 + dy_norm * H`
   - `w = w_norm * H`, `h = h_norm * H`
-- 支持按分辨率保存覆盖配置 `data/layout_{W}x{H}.json`，缺失时回退默认比例。
-- **外部截屏与零校准本地 `det + rec` OCR**：外部窗口截屏采用 `xcap`（Windows Graphics Capture）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位三张海克斯卡标题并按分辨率自学习缓存 `data/layout_{W}x{H}.json`，彻底无需用户手工画红框校准。
-- **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、画面中心缩略图变化门控、选满 4 个海克斯后自动休眠，以及选卡框消失瞬间的只读鼠标坐标推断已选海克斯。
+- 支持按分辨率保存覆盖配置 `%APPDATA%\HexHelper\layout\layout_{W}x{H}.json`（首次启动自动迁移便携目录旧的 `data/layout_*.json`），缺失时回退默认比例。
+- **外部截屏与零校准本地 `det + rec` OCR**：已学习布局时仅用 GDI BitBlt 截取标题带，失败或空白时回退整帧（GDI 失败再回退 WGC）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位三张海克斯卡标题并按分辨率自学习缓存布局，彻底无需用户手工画红框校准。属性碎片（属性锻造器）通过独立卡名词表识别，不依赖胜率库，展示卡名与效果并交由 AI 分析。
+- **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、标题带槽位门禁（亮/暗比例与上下边缘留白，过滤普通战斗画面与计分板）、等级阶段仅开启短时高频窗口 + 全程低成本心跳、二次确认与选卡框消失瞬间的只读鼠标坐标推断已选海克斯。
 - **模糊匹配**：OCR 输出字符串去除空白/标点后，通过编辑距离与包含度匹配 `knowledge_bundle.json` 中候选集合，输出置信度。
 - **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 基于 Trait 抽象，支持通过 `hex-cli replay` 从 `fixtures/` 加载本地 PNG + `allgamedata_sample.json`，开发机不开 LOL 即可端到端调试与测试。
 

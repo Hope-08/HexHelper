@@ -7,7 +7,9 @@ use hexhelper_capture::{OnnxOcrDetEngine, OnnxOcrEngine};
 use hexhelper_core::{load_bundle, AdviceResponse, HotkeyConfig, KnowledgeBundle};
 
 use crate::analysis::{AnalysisGate, PickedTracker, WatcherStatusPayload};
-use crate::portable::{detect_portable_root, load_config, migrate_legacy_config, user_config_dir};
+use crate::portable::{
+    detect_portable_root, load_config, migrate_legacy_config, migrate_legacy_layout, user_config_dir,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,8 +39,9 @@ impl AppState {
         let root = portable.root;
         let config_dir = user_config_dir();
         migrate_legacy_config(&root, &config_dir).expect("迁移旧配置到用户配置目录失败");
+        let layout_dir = config_dir.join("layout");
+        migrate_legacy_layout(&root, &layout_dir).expect("迁移旧布局到用户配置目录失败");
         let bundle_path = root.join("data").join("cache").join("knowledge_bundle.json");
-        let layout_dir = root.join("data");
         let ocr_dir = root.join("data").join("models").join("ocr");
         let loaded_cfg = load_config(&config_dir).ok().map(|item| item.config);
         let hotkeys = loaded_cfg

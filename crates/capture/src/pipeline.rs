@@ -57,6 +57,53 @@ pub fn recognize_layout(
     Ok(recognized)
 }
 
+/// 在已截取的标题带小图上按布局裁剪 3 个槽位，返回框仍映射回整帧客户区坐标。
+pub fn recognize_layout_band(
+    engine: &dyn OcrEngine,
+    band: &RgbaImage,
+    origin_x: u32,
+    origin_y: u32,
+    frame_width: u32,
+    frame_height: u32,
+    layout: &LayoutConfig,
+) -> Result<Vec<RecognizedSlot>, CaptureError> {
+    layout.validate()?;
+    let mut recognized = Vec::with_capacity(layout.slots.len());
+    for (slot, norm) in layout.slots.iter().enumerate() {
+        let full = norm.to_pixel(frame_width, frame_height);
+        let local = PixelRect {
+            x: full.x - origin_x,
+            y: full.y - origin_y,
+            width: full.width,
+            height: full.height,
+        };
+        let crop = local.crop_from(band)?;
+        let OcrLine { text, confidence } = engine.recognize(&crop)?;
+        recognized.push(RecognizedSlot {
+            slot,
+            text,
+            confidence,
+            rect: full,
+        });
+    }
+    Ok(recognized)
+}
+
+/// 把整帧自动识别结果统一转换为带坐标的识别槽位，供后续组装推荐复用。
+pub fn recognized_from_auto(result: &AutoRecognizeResult) -> Vec<RecognizedSlot> {
+    result
+        .slots
+        .iter()
+        .zip(result.rects.iter())
+        .map(|(slot, rect)| RecognizedSlot {
+            slot: slot.slot,
+            text: slot.raw_text.clone(),
+            confidence: slot.ocr_confidence,
+            rect: *rect,
+        })
+        .collect()
+}
+
 /// 将 OCR 文本通过编辑距离/包含度模糊匹配到 knowledge_bundle 中的海克斯。
 pub fn match_slots_to_bundle(
     bundle: &KnowledgeBundle,
@@ -433,6 +480,26 @@ mod tests {
                     index + 1,
                     slot.raw_text
                 );
+            }
+
+            // 标题带小图裁剪后识别结果与整帧坐标必须保持一致。
+            let band = layout.band_bounds(width, height, 0.06).expect("band bounds");
+            let band_image = band.crop_from(&image).expect("crop band");
+            let band_slots = recognize_layout_band(
+                &engine, &band_image, band.x, band.y, width, height, &layout,
+            )
+            .expect("recognize layout band");
+            let band_matched = match_slots_to_bundle(&bundle, &band_slots);
+            for (index, expected) in SAMPLE_AUGMENT_NAMES.iter().enumerate() {
+                let resolved = band_matched[index].resolved.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "{width}x{height} band slot {} OCR='{}' 未匹配到 {expected}",
+                        index + 1,
+                        band_matched[index].raw_text
+                    )
+                });
+                assert_eq!(resolved.name, *expected);
+                assert_eq!(band_slots[index].rect, layout.slots[index].to_pixel(width, height));
             }
         }
     }

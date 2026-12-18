@@ -2,7 +2,7 @@
   "llm": {
     "enabled": true,
     "active_profile": "default",
-    "timeout_ms": 4000,
+    "timeout_ms": 15000,
     "profiles": {
       "default": {
         "protocol": "openai_chat",

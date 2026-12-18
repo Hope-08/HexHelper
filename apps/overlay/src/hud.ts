@@ -20,6 +20,31 @@ function normalizeName(name: string): string {
   return name.replace(/\s+/g, "").toLowerCase();
 }
 
+function isShardSelection(fast: FastLayerPayload): boolean {
+  return (
+    fast.ranked.length > 0 &&
+    fast.ranked.every((item) => item.augment_id.startsWith("shard:"))
+  );
+}
+
+function findRankedByName(
+  fast: FastLayerPayload,
+  name: string,
+): CandidateScore | null {
+  const target = normalizeName(name);
+  if (!target) return null;
+  return (
+    fast.ranked.find((item) => {
+      const candidate = normalizeName(item.augment_name);
+      return (
+        candidate === target ||
+        candidate.includes(target) ||
+        target.includes(candidate)
+      );
+    }) ?? null
+  );
+}
+
 function alignThreeSlots(fast: FastLayerPayload): Array<CandidateScore | null> {
   const byId = new Map<string, CandidateScore>();
   const byName = new Map<string, CandidateScore>();
@@ -51,15 +76,10 @@ function resolveHeroCandidateId(
   smart: SmartLayerPayload | null,
 ): string | null {
   if (smart?.status === "ok" && smart.advice?.pick) {
-    const target = normalizeName(smart.advice.pick);
-    const hit = fast.ranked.find(
-      (item) =>
-        normalizeName(item.augment_name) === target ||
-        normalizeName(item.augment_name).includes(target) ||
-        target.includes(normalizeName(item.augment_name)),
-    );
+    const hit = findRankedByName(fast, smart.advice.pick);
     if (hit) return hit.augment_id;
   }
+  if (isShardSelection(fast)) return null;
   return fast.ranked[0]?.augment_id ?? null;
 }
 
@@ -97,7 +117,9 @@ function buildSummaryHtml(
   const pickName = fallback?.pick ?? fast.ranked[0]?.augment_name ?? "";
   const badge = fallback?.should_reroll
     ? `<span class="sum-pill is-reroll">建议刷新</span>`
-    : `<span class="sum-pill is-local">大数据推荐${pickName ? ` · ${esc(pickName)}` : ""}</span>`;
+    : isShardSelection(fast)
+      ? `<span class="sum-pill is-local">属性碎片</span>`
+      : `<span class="sum-pill is-local">大数据推荐${pickName ? ` · ${esc(pickName)}` : ""}</span>`;
   const text = fallback
     ? `<span class="sum-v">${esc(fallback.headline)}</span>${
         fallback.detail
@@ -188,21 +210,29 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
           `;
         }
 
-        const isHero = cand.augment_id === heroId && cand.all_games > 0;
+        const isShard = cand.augment_id.startsWith("shard:");
+        const isHero =
+          cand.augment_id === heroId && (cand.all_games > 0 || isShard);
         if (isHero) heroSlotIndex = index;
         const tier = computeTier(cand.all_wilson, fast!.hero.win_rate, cand.all_games);
-        const rankText = isHero
-          ? isReroll
-            ? `${tier.label} · 相对最稳`
-            : `${tier.label} · 首推`
-          : tier.label;
+        const rankText = isShard
+          ? isHero
+            ? "首推 · 属性碎片"
+            : "属性碎片"
+          : isHero
+            ? isReroll
+              ? `${tier.label} · 相对最稳`
+              : `${tier.label} · 首推`
+            : tier.label;
 
-        const subLine = [
-          cand.top_games > 0 ? `高分 ${pct(cand.top_wilson)}` : "",
-          formatCompactGames(cand.all_games),
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        const subLine = isShard
+          ? [cand.augment_name, cand.description].filter(Boolean).join(" · ")
+          : [
+              cand.top_games > 0 ? `高分 ${pct(cand.top_wilson)}` : "",
+              formatCompactGames(cand.all_games),
+            ]
+              .filter(Boolean)
+              .join(" · ");
 
         const topRow = isHero
           ? `<div class="card-top-slot is-hero-slot">
@@ -221,7 +251,7 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
                 </div>
                 <div class="card-sub">${esc(subLine || "暂无样本")}</div>
               </div>
-              <div class="card-wr">${cand.all_games > 0 ? pct(cand.all_wilson) : "--"}</div>
+              <div class="card-wr${isShard ? " shard-wr" : ""}">${isShard ? "属性" : cand.all_games > 0 ? pct(cand.all_wilson) : "--"}</div>
             </div>
           </article>
         `;

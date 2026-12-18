@@ -56,13 +56,13 @@ const PROTOCOLS: Protocol[] = [
 ];
 
 const EFFORTS: Array<{ value: ReasoningEffort | ""; label: string }> = [
-  { value: "", label: "默认（不传）" },
-  { value: "none", label: "关闭" },
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "xhigh", label: "很高" },
-  { value: "max", label: "最高" },
+  { value: "", label: "default" },
+  { value: "none", label: "none" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+  { value: "xhigh", label: "xhigh" },
+  { value: "max", label: "max" },
 ];
 
 function isLocalOllamaUrl(url: string): boolean {

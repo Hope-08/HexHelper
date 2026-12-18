@@ -94,6 +94,103 @@ pub fn signature_diff(a: &[u8; 64], b: &[u8; 64]) -> u32 {
         .sum()
 }
 
+/// 用 GDI BitBlt 直接截取屏幕矩形（不含 CAPTUREBLT，天然排除 HUD 等分层窗口）。
+/// 用于已学习布局后的标题带小区域截屏，避免每轮 WGC 枚举整窗的高开销。
+#[cfg(windows)]
+pub fn capture_screen_rect(x: i32, y: i32, width: u32, height: u32) -> Result<RgbaImage, CaptureError> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    if width == 0 || height == 0 {
+        return Err(CaptureError::Window(format!(
+            "GDI 截屏区域为空 ({width}x{height})"
+        )));
+    }
+    let w = width as i32;
+    let h = height as i32;
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err(CaptureError::Window("GetDC 获取屏幕 DC 失败".to_string()));
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err(CaptureError::Window("CreateCompatibleDC 失败".to_string()));
+        }
+        let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+        if bitmap.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err(CaptureError::Window("CreateCompatibleBitmap 失败".to_string()));
+        }
+        let previous = SelectObject(mem_dc, bitmap);
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut buffer = vec![0u8; width as usize * height as usize * 4];
+        let lines = GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height,
+            buffer.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        SelectObject(mem_dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if blt_ok == 0 {
+            return Err(CaptureError::Window("BitBlt 截屏失败".to_string()));
+        }
+        if lines == 0 {
+            return Err(CaptureError::Window("GetDIBits 读取截屏像素失败".to_string()));
+        }
+        for chunk in buffer.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+            chunk[3] = 255;
+        }
+        RgbaImage::from_raw(width, height, buffer)
+            .ok_or_else(|| CaptureError::Window("GDI 截屏缓冲尺寸不匹配".to_string()))
+    }
+}
+
+/// 检测 GDI/WGC 截到全黑或空帧（安全桌面、DRM、最小化等场景）。
+pub fn is_blank_frame(image: &RgbaImage) -> bool {
+    let w = image.width();
+    let h = image.height();
+    if w == 0 || h == 0 {
+        return true;
+    }
+    for gy in 0..16u32 {
+        for gx in 0..16u32 {
+            let x = (((gx * 2 + 1) * w) / 32).min(w - 1);
+            let y = (((gy * 2 + 1) * h) / 32).min(h - 1);
+            let p = image.get_pixel(x, y);
+            let luma = (p[0] as u16 * 30 + p[1] as u16 * 59 + p[2] as u16 * 11) / 100;
+            if luma >= 8 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 从整窗截屏中裁剪出客户区（兼容窗口边框与 DPI 缩放）。
 pub fn crop_client_area(full: &RgbaImage, area: &ClientArea) -> Result<RgbaImage, CaptureError> {
     if area.window_width == 0 || area.window_height == 0 {
@@ -140,5 +237,18 @@ mod tests {
         let cropped = crop_client_area(&full, &area).unwrap();
         assert_eq!(cropped.width(), 784);
         assert_eq!(cropped.height(), 529);
+    }
+
+    #[test]
+    fn detects_blank_frame_but_accepts_visible_content() {
+        let black = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 255]));
+        assert!(is_blank_frame(&black));
+        let mut visible = black.clone();
+        for y in 12..20 {
+            for x in 28..36 {
+                visible.put_pixel(x, y, Rgba([120, 120, 120, 255]));
+            }
+        }
+        assert!(!is_blank_frame(&visible));
     }
 }

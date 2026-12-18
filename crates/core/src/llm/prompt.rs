@@ -57,10 +57,11 @@ pub struct AdviceRequest {
 }
 
 pub const SYSTEM_PROMPT: &str = "你是《英雄联盟》海克斯大乱斗（ARAM: Mayhem）的决策顾问。\
-严格规则：1) 只能引用用户消息中提供的英雄、海克斯原文描述、胜率与场次数据，禁止编造未提供的机制、数值或海克斯。\
+严格规则：1) 只能引用用户消息中提供的英雄、海克斯/属性碎片原文描述、胜率与场次数据，禁止编造未提供的机制、数值或海克斯。\
 2) 若海克斯原文中无明确联动机制，synergy 必须写“无明显质变”。3) 结合 Wilson 置信下界、样本量、标签与敌方阵容给出稳健选择。\
+若候选为属性碎片（没有胜率样本），按碎片效果与英雄属性、敌方阵容选择，should_reroll 必须为 false。\
 4) 只输出一个纯 JSON 对象，不要 Markdown 代码围栏或任何解释文字。\
-JSON 字段：pick（推荐海克斯名称，必须来自候选列表）、should_reroll（布尔）、synergy（与已选海克斯联动点）、\
+JSON 字段：pick（推荐卡名，必须来自候选列表）、should_reroll（布尔）、synergy（与已选海克斯联动点）、\
 counter_note（针对敌方阵容的考量）、build_shift（出装变阵或技能绑定提醒）、confidence（高/中/低）。\
 其中 synergy、counter_note、build_shift 三项中文合计不超过 120 字。";
 
@@ -121,6 +122,13 @@ pub fn build_prompt(request: &AdviceRequest) -> (String, String) {
         }
     }
 
+    if request
+        .candidates
+        .iter()
+        .any(|candidate| candidate.rarity == crate::shards::STAT_SHARD_RARITY)
+    {
+        user.push_str("【提示】本组为属性碎片选择，没有胜率样本；请按碎片效果、英雄属性与阵容选择，不要建议刷新。\n");
+    }
     user.push_str("【候选海克斯（权威数据）】\n");
     for (index, candidate) in request.candidates.iter().enumerate() {
         let tags = if candidate.tags.is_empty() {

@@ -128,3 +128,17 @@ pub fn is_hud_window_visible(window: &WebviewWindow) -> bool {
     }
     window.is_visible().unwrap_or(false)
 }
+
+/// 降低当前阻塞线程优先级，避免 OCR 推理抢占前台游戏线程。
+#[cfg(windows)]
+pub fn lower_current_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lower_current_thread_priority() {}

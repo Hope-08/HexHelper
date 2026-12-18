@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
-use crate::geo::NormRect;
+use crate::geo::{NormRect, PixelRect};
 
 pub const DEFAULT_LAYOUT_DIR: &str = "data";
 
@@ -107,6 +107,43 @@ impl LayoutConfig {
         self.save(&path)?;
         Ok(path)
     }
+
+    /// 由三个槽位外接矩形并外扩 margin（相对画面高度）得到标题带裁剪区域。
+    pub fn band_bounds(
+        &self,
+        frame_width: u32,
+        frame_height: u32,
+        margin: f64,
+    ) -> Option<PixelRect> {
+        if self.slots.is_empty() || frame_width == 0 || frame_height == 0 {
+            return None;
+        }
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for slot in &self.slots {
+            let rect = slot.to_pixel(frame_width, frame_height);
+            min_x = min_x.min(rect.x);
+            min_y = min_y.min(rect.y);
+            max_x = max_x.max(rect.x.saturating_add(rect.width));
+            max_y = max_y.max(rect.y.saturating_add(rect.height));
+        }
+        let margin_px = (frame_height as f64 * margin.max(0.0)).round() as u32;
+        let x0 = min_x.saturating_sub(margin_px);
+        let y0 = min_y.saturating_sub(margin_px);
+        let x1 = max_x.saturating_add(margin_px).min(frame_width);
+        let y1 = max_y.saturating_add(margin_px).min(frame_height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(PixelRect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +191,30 @@ mod tests {
             layout.validate(),
             Err(CaptureError::InvalidLayout(_))
         ));
+    }
+
+    #[test]
+    fn band_bounds_covers_all_slots_with_margin_and_clamps_to_frame() {
+        let layout = LayoutConfig::default();
+        let band = layout.band_bounds(2560, 1440, 0.06).expect("band");
+        // 默认三槽位横向 776..1784，纵向 677..763；外扩 0.06*1440=86
+        assert_eq!(
+            band,
+            PixelRect {
+                x: 690,
+                y: 591,
+                width: 1180,
+                height: 258
+            }
+        );
+        let edge = LayoutConfig {
+            slots: vec![
+                NormRect::new(-4.5, -4.5, 0.2, 0.05),
+                NormRect::new(0.0, 0.0, 0.2, 0.05),
+                NormRect::new(4.5, 4.5, 0.2, 0.05),
+            ],
+        };
+        let clamped = edge.band_bounds(1920, 1080, 0.06).expect("clamped band");
+        assert_eq!(clamped, PixelRect { x: 0, y: 0, width: 1920, height: 1080 });
     }
 }

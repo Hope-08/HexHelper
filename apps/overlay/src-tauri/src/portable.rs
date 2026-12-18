@@ -84,6 +84,39 @@ pub fn migrate_legacy_config(portable_root: &Path, config_dir: &Path) -> Result<
     Ok(())
 }
 
+/// 首次切换到用户配置目录时，把便携 data/ 下的旧布局校准文件复制过去（不覆盖已有布局）。
+pub fn migrate_legacy_layout(portable_root: &Path, layout_dir: &Path) -> Result<(), String> {
+    let legacy_dir = portable_root.join("data");
+    if !legacy_dir.is_dir() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(&legacy_dir)
+        .map_err(|error| format!("读取旧布局目录 {} 失败: {error}", legacy_dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("读取旧布局目录项 {} 失败: {error}", legacy_dir.display()))?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if !(name_text.starts_with("layout_") && name_text.ends_with(".json")) {
+            continue;
+        }
+        let source_path = entry.path();
+        if !source_path.is_file() {
+            continue;
+        }
+        let target_path = layout_dir.join(&name);
+        if target_path.is_file() {
+            continue;
+        }
+        std::fs::create_dir_all(layout_dir)
+            .map_err(|error| format!("创建布局目录 {} 失败: {error}", layout_dir.display()))?;
+        std::fs::copy(&source_path, &target_path).map_err(|error| {
+            format!("迁移旧布局 {} 失败: {error}", source_path.display())
+        })?;
+    }
+    Ok(())
+}
+
 /// 界面保存默认写入用户配置目录的 config.local.json（若已存在）或 config.json，绝不改动 config.example.json。
 pub fn config_save_path(config_dir: &Path) -> PathBuf {
     let local = config_dir.join(CONFIG_LOCAL_FILE);
@@ -273,6 +306,33 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&portable_dir);
         let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[test]
+    fn migrates_legacy_layout_files_once_without_overwriting_user_layout() {
+        let portable_dir = temp_root("legacy-layout-portable");
+        let layout_dir = temp_root("legacy-layout-user");
+        std::fs::create_dir_all(portable_dir.join("data")).unwrap();
+        let legacy_file = portable_dir.join("data").join("layout_2560x1440.json");
+        std::fs::write(&legacy_file, "{\"slots\":[]}\n").unwrap();
+        std::fs::write(portable_dir.join("data").join("layout_notes.txt"), "ignore").unwrap();
+
+        migrate_legacy_layout(&portable_dir, &layout_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout_dir.join("layout_2560x1440.json")).unwrap(),
+            "{\"slots\":[]}\n"
+        );
+        assert!(!layout_dir.join("layout_notes.txt").exists());
+
+        std::fs::write(layout_dir.join("layout_2560x1440.json"), "{\"slots\":[\"user\"]}\n").unwrap();
+        migrate_legacy_layout(&portable_dir, &layout_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(layout_dir.join("layout_2560x1440.json")).unwrap(),
+            "{\"slots\":[\"user\"]}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&portable_dir);
+        let _ = std::fs::remove_dir_all(&layout_dir);
     }
 
     #[test]

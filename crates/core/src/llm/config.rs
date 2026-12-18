@@ -8,7 +8,7 @@ fn default_true() -> bool {
 }
 
 fn default_timeout_ms() -> u64 {
-    4000
+    15000
 }
 
 fn default_max_tokens() -> u32 {
@@ -196,7 +196,7 @@ mod tests {
         let config = AppConfig::from_str(config_text).expect("example config parses");
         assert!(config.llm.enabled);
         assert_eq!(config.llm.active_profile, "default");
-        assert_eq!(config.llm.timeout_ms, 4000);
+        assert_eq!(config.llm.timeout_ms, 15000);
         assert_eq!(config.llm.profiles.len(), 5);
         assert_eq!(
             config.llm.profiles["default"].protocol,
@@ -244,7 +244,7 @@ mod tests {
         let profile = &config.llm.profiles["default"];
         assert_eq!(profile.max_tokens, 2048);
         assert_eq!(profile.reasoning_effort, None);
-        assert_eq!(config.llm.timeout_ms, 4000);
+        assert_eq!(config.llm.timeout_ms, 15000);
     }
 
     #[test]

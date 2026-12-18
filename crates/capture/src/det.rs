@@ -33,7 +33,11 @@ impl OnnxOcrDetEngine {
         }
         let environment = shared_ort_env()?.clone();
         let mut builder = Session::builder(&environment)
-            .map_err(|error| CaptureError::Ocr(format!("创建 DET 会话失败: {error}")))?;
+            .map_err(|error| CaptureError::Ocr(format!("创建 DET 会话失败: {error}")))?
+            .with_intra_threads(1)
+            .map_err(|error| CaptureError::Ocr(format!("设置 DET 单线程推理失败: {error}")))?
+            .with_inter_threads(1)
+            .map_err(|error| CaptureError::Ocr(format!("设置 DET 单线程调度失败: {error}")))?;
         let session = builder
             .commit_from_file(model_path)
             .map_err(|error| CaptureError::Ocr(format!("加载 DET 模型失败: {error}")))?;

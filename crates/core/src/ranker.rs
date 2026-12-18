@@ -263,6 +263,9 @@ pub fn resolve_augment(bundle: &KnowledgeBundle, query: &str) -> Option<Resolved
     if trimmed.is_empty() {
         return None;
     }
+    if crate::shards::resolve_stat_shard(trimmed).is_some() {
+        return None;
+    }
     if let Some((id, augment)) = bundle.augments.get_key_value(trimmed) {
         return Some(ResolvedAugment {
             id: id.clone(),

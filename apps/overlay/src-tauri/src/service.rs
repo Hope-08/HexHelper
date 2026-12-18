@@ -4,13 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexhelper_capture::{
-    ensure_ocr_assets, ocr_assets_status, recognize_auto, ClientArea, OnnxOcrDetEngine,
-    OnnxOcrEngine, PixelRect, XcapFrameCapturer, OCR_DET_MODEL_FILE, OCR_DICT_FILE, OCR_MODEL_FILE,
+    ensure_ocr_assets, match_slots_to_bundle, ocr_assets_status, recognize_auto,
+    recognize_layout_band, recognized_from_auto, ClientArea, MatchedSlot, OnnxOcrDetEngine,
+    OnnxOcrEngine, PixelRect, RecognizedSlot, OCR_DET_MODEL_FILE, OCR_DICT_FILE, OCR_MODEL_FILE,
 };
 use hexhelper_core::{
     build_advice_request, build_local_summary, fetch_latest_meta, localize_core_builds,
-    rank_candidates, resolve_hero, sync_and_save, CandidateScore, KnowledgeBundle, LlmAdvisor,
-    LlmClient, ResolvedHero, SyncSource,
+    rank_candidates, resolve_augment, resolve_hero, resolve_stat_shard, sync_and_save,
+    CandidateScore, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, ResolvedStatShard,
+    SyncSource, STAT_SHARD_RARITY,
 };
 use hexhelper_lol_api::{
     GameStateSource, LiveClientApiSource, LiveMatchContext, ReadOnlyLcuSource,
@@ -316,6 +318,27 @@ pub fn compute_hud_geometry(
     (phys_w, phys_h, x, y, css_scale)
 }
 
+/// 仅当尺寸/位置变化或窗口不可见时才调用原生 set/show，避免稳定展示期间每次刷新都重排窗口。
+fn apply_hud_geometry(window: &WebviewWindow, phys_w: u32, phys_h: u32, x: i32, y: i32) {
+    let size_changed = window
+        .inner_size()
+        .map(|size| size.width != phys_w || size.height != phys_h)
+        .unwrap_or(true);
+    let pos_changed = window
+        .outer_position()
+        .map(|position| position.x != x || position.y != y)
+        .unwrap_or(true);
+    if size_changed {
+        let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+    }
+    if pos_changed {
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+    if size_changed || pos_changed || !is_hud_window_visible(window) {
+        show_hud_no_activate(window);
+    }
+}
+
 /// 将局内 HUD 精确等比定位在游戏三张海克斯卡正上方，返回前端 CSS 缩放系数。
 pub fn position_hud_above_cards(
     app: &AppHandle,
@@ -328,9 +351,7 @@ pub fn position_hud_above_cards(
     app.state::<AppState>().preview_seq.fetch_add(1, Ordering::SeqCst);
     let dpi = window.scale_factor().unwrap_or(1.0);
     let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(client_area, dpi);
-    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
-    show_hud_no_activate(&window);
+    apply_hud_geometry(&window, phys_w, phys_h, x, y);
     css_scale
 }
 
@@ -360,9 +381,7 @@ pub fn position_hud_center_top(app: &AppHandle) -> f64 {
     };
     let dpi = monitor.scale_factor();
     let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(&area, dpi);
-    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
-    show_hud_no_activate(&window);
+    apply_hud_geometry(&window, phys_w, phys_h, x, y);
     css_scale
 }
 
@@ -483,28 +502,108 @@ fn resolve_hero_name(bundle: &KnowledgeBundle, query: &str) -> Option<String> {
     bundle.heroes.get(query).map(|hero| hero.name.clone())
 }
 
-pub fn prepare_frame_auto(
+fn shard_candidate(query: &str, shard: ResolvedStatShard) -> CandidateScore {
+    CandidateScore {
+        query: query.to_string(),
+        augment_id: shard.id,
+        augment_name: shard.name,
+        rarity: STAT_SHARD_RARITY.to_string(),
+        description: shard.description,
+        icon_path: String::new(),
+        match_score: shard.match_score,
+        all_games: 0,
+        all_wins: 0,
+        all_win_rate: 0.0,
+        all_wilson: 0.0,
+        top_games: 0,
+        top_wins: 0,
+        top_win_rate: 0.0,
+        top_wilson: 0.0,
+        tags: Vec::new(),
+    }
+}
+
+fn prepare_frame_from_matched(
     bundle: &KnowledgeBundle,
-    rec: &OnnxOcrEngine,
-    det: Option<&OnnxOcrDetEngine>,
-    frame: &RgbaImage,
-    layout_dir: &Path,
+    matched: &[MatchedSlot],
+    rects: Vec<PixelRect>,
     context: &LiveMatchContext,
+    fallback_slots: Option<&[Option<String>]>,
 ) -> Result<PreparedCardFrame, String> {
-    let auto = recognize_auto(rec, det, frame, layout_dir, bundle)
-        .map_err(|error| format!("识卡失败: {error}"))?;
-    let ocr_slots: Vec<OcrSlotView> = auto
-        .slots
+    let shard_mode = matched
         .iter()
-        .map(|slot| OcrSlotView {
+        .filter(|slot| resolve_stat_shard(&slot.raw_text).is_some())
+        .count()
+        >= 2;
+    let resolved_count = matched.iter().filter(|slot| slot.resolved.is_some()).count();
+    let can_merge_partial = matched.len() == 3
+        && resolved_count == 2
+        && fallback_slots.is_some_and(|previous| {
+            previous.len() == 3
+                && previous.iter().flatten().any(|previous_name| {
+                    matched.iter().any(|slot| {
+                        slot.resolved
+                            .as_ref()
+                            .is_some_and(|resolved| &resolved.name == previous_name)
+                    })
+                })
+        });
+
+    let mut shard_candidates: Vec<CandidateScore> = Vec::new();
+    let mut ocr_slots: Vec<OcrSlotView> = Vec::with_capacity(matched.len());
+    for (index, slot) in matched.iter().enumerate() {
+        if shard_mode {
+            if let Some(shard) = resolve_stat_shard(&slot.raw_text) {
+                if !shard_candidates
+                    .iter()
+                    .any(|candidate| candidate.augment_id == shard.id)
+                {
+                    shard_candidates.push(shard_candidate(&slot.raw_text, shard.clone()));
+                }
+                ocr_slots.push(OcrSlotView {
+                    slot: slot.slot,
+                    raw_text: slot.raw_text.clone(),
+                    ocr_confidence: slot.ocr_confidence,
+                    matched_id: Some(shard.id.clone()),
+                    matched_name: Some(shard.name.clone()),
+                    match_score: Some(shard.match_score),
+                });
+            } else {
+                ocr_slots.push(OcrSlotView {
+                    slot: slot.slot,
+                    raw_text: slot.raw_text.clone(),
+                    ocr_confidence: slot.ocr_confidence,
+                    matched_id: None,
+                    matched_name: None,
+                    match_score: None,
+                });
+            }
+            continue;
+        }
+        let mut matched_id = slot.resolved.as_ref().map(|item| item.id.clone());
+        let mut matched_name = slot.resolved.as_ref().map(|item| item.name.clone());
+        let mut match_score = slot.resolved.as_ref().map(|item| item.match_score);
+        if can_merge_partial && slot.resolved.is_none() {
+            if let Some(previous_name) = fallback_slots
+                .and_then(|previous| previous.get(index))
+                .and_then(|name| name.as_deref())
+            {
+                if let Some(resolved) = resolve_augment(bundle, previous_name) {
+                    matched_id = Some(resolved.id);
+                    matched_name = Some(resolved.name);
+                    match_score = Some(resolved.match_score);
+                }
+            }
+        }
+        ocr_slots.push(OcrSlotView {
             slot: slot.slot,
             raw_text: slot.raw_text.clone(),
             ocr_confidence: slot.ocr_confidence,
-            matched_id: slot.resolved.as_ref().map(|item| item.id.clone()),
-            matched_name: slot.resolved.as_ref().map(|item| item.name.clone()),
-            match_score: slot.resolved.as_ref().map(|item| item.match_score),
-        })
-        .collect();
+            matched_id,
+            matched_name,
+            match_score,
+        });
+    }
 
     let hero_query = context
         .hero
@@ -522,20 +621,23 @@ pub fn prepare_frame_auto(
         .or(fallback_hero)
         .ok_or_else(|| format!("无法识别英雄 '{hero_query}'"))?;
 
-    let mut unique_candidates: Vec<String> = Vec::new();
-    for slot in &auto.slots {
-        if let Some(resolved) = &slot.resolved {
-            if !unique_candidates.contains(&resolved.name) {
-                unique_candidates.push(resolved.name.clone());
+    let (resolved_hero, ranked) = if shard_mode {
+        (resolved_hero, shard_candidates)
+    } else {
+        let mut unique_candidates: Vec<String> = Vec::new();
+        for slot in &ocr_slots {
+            if let Some(name) = &slot.matched_name {
+                if !unique_candidates.contains(name) {
+                    unique_candidates.push(name.clone());
+                }
             }
         }
-    }
-
-    let (resolved_hero, ranked) = if unique_candidates.is_empty() {
-        (resolved_hero, Vec::new())
-    } else {
-        rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
-            .map_err(|error| format!("胜率排序失败: {error}"))?
+        if unique_candidates.is_empty() {
+            (resolved_hero, Vec::new())
+        } else {
+            rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
+                .map_err(|error| format!("胜率排序失败: {error}"))?
+        }
     };
 
     let hero_info = bundle.heroes.get(&resolved_hero.id);
@@ -551,13 +653,11 @@ pub fn prepare_frame_auto(
         .unwrap_or_default();
     let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
 
-    let mut key_parts: Vec<String> = auto
-        .slots
+    let mut key_parts: Vec<String> = ocr_slots
         .iter()
-        .map(|s| {
-            s.resolved
-                .as_ref()
-                .map(|r| r.id.clone())
+        .map(|slot| {
+            slot.matched_id
+                .clone()
                 .unwrap_or_else(|| "-".to_string())
         })
         .collect();
@@ -580,12 +680,37 @@ pub fn prepare_frame_auto(
     Ok(PreparedCardFrame {
         hero,
         ocr_slots,
-        rects: auto.rects,
+        rects,
         ranked,
         resolved_hero,
         enemies,
         combo_key,
     })
+}
+
+pub fn prepare_frame_from_recognized(
+    bundle: &KnowledgeBundle,
+    recognized: &[RecognizedSlot],
+    context: &LiveMatchContext,
+    fallback_slots: Option<&[Option<String>]>,
+) -> Result<PreparedCardFrame, String> {
+    let matched = match_slots_to_bundle(bundle, recognized);
+    let rects = recognized.iter().map(|slot| slot.rect).collect();
+    prepare_frame_from_matched(bundle, &matched, rects, context, fallback_slots)
+}
+
+pub fn prepare_frame_auto(
+    bundle: &KnowledgeBundle,
+    rec: &OnnxOcrEngine,
+    det: Option<&OnnxOcrDetEngine>,
+    frame: &RgbaImage,
+    layout_dir: &Path,
+    context: &LiveMatchContext,
+    fallback_slots: Option<&[Option<String>]>,
+) -> Result<PreparedCardFrame, String> {
+    let auto = recognize_auto(rec, det, frame, layout_dir, bundle)
+        .map_err(|error| format!("识卡失败: {error}"))?;
+    prepare_frame_from_matched(bundle, &auto.slots, auto.rects, context, fallback_slots)
 }
 
 pub async fn fetch_live_context() -> Result<LiveMatchContext, String> {
@@ -734,14 +859,27 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
             emit_notice(&app_handle, "当前未检测到进行中的海克斯大乱斗对局");
             return;
         };
-        let captured = tokio::task::spawn_blocking(|| {
-            let capturer = XcapFrameCapturer::new().map_err(|e| e.to_string())?;
-            capturer.capture_with_area().map_err(|e| e.to_string())
+        let layout_dir = state.layout_dir.clone();
+        let captured = tokio::task::spawn_blocking(move || {
+            crate::watcher::capture_probe(&layout_dir, true)
         })
         .await;
-        let Ok(Ok(frame)) = captured else {
-            emit_notice(&app_handle, "未能截取英雄联盟画面（请确认游戏为无边框或窗口化）");
-            return;
+        let probe = match captured {
+            Ok(Ok(Some(probe))) => probe,
+            Ok(Ok(None)) => {
+                emit_notice(&app_handle, "未能截取英雄联盟画面（请确认游戏为无边框或窗口化）");
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::debug!("手动识卡截屏失败: {error}");
+                emit_notice(&app_handle, format!("未能截取英雄联盟画面：{error}"));
+                return;
+            }
+            Err(error) => {
+                tracing::debug!("手动识卡截屏任务异常: {error}");
+                emit_notice(&app_handle, "手动识卡截屏任务异常，请重试");
+                return;
+            }
         };
         let (rec, det) = match ensure_ocr_engines(&state).await {
             Ok(engines) => engines,
@@ -750,19 +888,38 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
                 return;
             }
         };
-        let layout_dir = state.layout_dir.clone();
+        let layout_dir_task = state.layout_dir.clone();
         let bundle_task = bundle.clone();
         let ctx_task = context.clone();
-        let img_task = frame.image.clone();
+        let client_area = probe.client_area;
+        let band = probe.band;
+        let image = probe.image;
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare_frame_auto(
-                &bundle_task,
-                rec.as_ref(),
-                det.as_deref(),
-                &img_task,
-                &layout_dir,
-                &ctx_task,
-            )
+            crate::win32_ext::lower_current_thread_priority();
+            let recognized = match band {
+                Some(band) => recognize_layout_band(
+                    rec.as_ref(),
+                    &image,
+                    band.origin_x,
+                    band.origin_y,
+                    client_area.width,
+                    client_area.height,
+                    &band.layout,
+                )
+                .map_err(|error| format!("标题带识卡失败: {error}"))?,
+                None => {
+                    let auto = recognize_auto(
+                        rec.as_ref(),
+                        det.as_deref(),
+                        &image,
+                        &layout_dir_task,
+                        &bundle_task,
+                    )
+                    .map_err(|error| format!("整帧识卡失败: {error}"))?;
+                    recognized_from_auto(&auto)
+                }
+            };
+            prepare_frame_from_recognized(&bundle_task, &recognized, &ctx_task, None)
         })
         .await;
         match prepared {
@@ -784,19 +941,33 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
                     }
                     tracker.list()
                 };
+                tracing::debug!(
+                    "手动识卡成功: ranked={} elapsed={}ms",
+                    prepared.ranked.len(),
+                    started.elapsed().as_millis()
+                );
                 publish_cards_to_hud(
                     &app_handle,
                     &state,
                     bundle,
                     prepared,
-                    &frame.client_area,
+                    &client_area,
                     picked,
                     started.elapsed().as_millis() as u64,
                     0,
                 );
             }
-            _ => {
+            Ok(Ok(_)) => {
+                tracing::debug!("手动识卡未匹配: elapsed={}ms", started.elapsed().as_millis());
                 emit_notice(&app_handle, "画面中未发现海克斯三选一卡片");
+            }
+            Ok(Err(error)) => {
+                tracing::warn!("手动识卡失败: {error}");
+                emit_notice(&app_handle, format!("识卡失败：{error}"));
+            }
+            Err(error) => {
+                tracing::warn!("手动识卡任务异常: {error}");
+                emit_notice(&app_handle, "手动识卡任务异常，请重试");
             }
         }
     });
@@ -1037,16 +1208,18 @@ async fn run_smart_layer(
 pub fn init_hud_window(app: &AppHandle) {
     if let Some(window) = hud_window(app) {
         configure_hud_window_no_activate(&window);
-        let _ = window.hide();
+        // 与 show/hide 保持一致走原生 ShowWindow，避免 Tauri 内部可见状态不同步导致空 HUD 残留显示。
+        hide_hud_window(&window);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use hexhelper_capture::{load_image, OnnxOcrEngine};
-    use hexhelper_core::load_bundle;
+    use hexhelper_core::{load_bundle, AugmentInfo, BundleMeta, HeroInfo};
     use hexhelper_lol_api::FixtureGameStateSource;
 
     use super::*;
@@ -1095,6 +1268,202 @@ mod tests {
     }
 
     #[test]
+    fn partial_match_merges_missing_slot_only_when_previous_cards_overlap() {
+        let mut augments = BTreeMap::new();
+        for (id, name) in [("1388", "无限循环往复"), ("1030", "尤里卡"), ("1048", "珠光护手")] {
+            augments.insert(
+                id.to_string(),
+                AugmentInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    rarity: "prismatic".to_string(),
+                    description: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
+        let mut heroes = BTreeMap::new();
+        heroes.insert(
+            "99".to_string(),
+            HeroInfo {
+                id: "99".to_string(),
+                name: "拉克丝".to_string(),
+                title: String::new(),
+                games: 100,
+                wins: 50,
+                win_rate: 0.5,
+                pick_rate: 0.0,
+                rank: 1,
+                low_sample: false,
+                core_builds: Vec::new(),
+            },
+        );
+        let bundle = KnowledgeBundle {
+            meta: BundleMeta {
+                patch: "test".to_string(),
+                seq: 1,
+                snapshot_at: None,
+                source_path: "test".to_string(),
+                hero_count: 1,
+                augment_count: augments.len(),
+                described_augment_count: 0,
+            },
+            heroes,
+            items: BTreeMap::new(),
+            item_icons: BTreeMap::new(),
+            augments,
+            hero_augments: BTreeMap::new(),
+            top_hero_augments: BTreeMap::new(),
+        };
+        let context = LiveMatchContext {
+            source: "test".to_string(),
+            phase: "InProgress".to_string(),
+            game_mode: "KIWI".to_string(),
+            game_time_secs: 0,
+            level: 11,
+            hero: Some("拉克丝".to_string()),
+            enemies: Vec::new(),
+            picked_augments: Vec::new(),
+        };
+        let matched = vec![
+            MatchedSlot {
+                slot: 0,
+                raw_text: "无限循环往复".to_string(),
+                ocr_confidence: 0.99,
+                resolved: resolve_augment(&bundle, "无限循环往复"),
+            },
+            MatchedSlot {
+                slot: 1,
+                raw_text: "口口口".to_string(),
+                ocr_confidence: 0.2,
+                resolved: None,
+            },
+            MatchedSlot {
+                slot: 2,
+                raw_text: "珠光护手".to_string(),
+                ocr_confidence: 0.98,
+                resolved: resolve_augment(&bundle, "珠光护手"),
+            },
+        ];
+        let rects = vec![
+            PixelRect { x: 0, y: 0, width: 10, height: 10 },
+            PixelRect { x: 20, y: 0, width: 10, height: 10 },
+            PixelRect { x: 40, y: 0, width: 10, height: 10 },
+        ];
+        let fallback = vec![
+            Some("无限循环往复".to_string()),
+            Some("尤里卡".to_string()),
+            Some("珠光护手".to_string()),
+        ];
+        let merged =
+            prepare_frame_from_matched(&bundle, &matched, rects.clone(), &context, Some(&fallback))
+                .expect("merged frame");
+        assert_eq!(merged.ocr_slots[1].matched_name.as_deref(), Some("尤里卡"));
+        assert_eq!(merged.ranked.len(), 3);
+
+        let not_merged = prepare_frame_from_matched(&bundle, &matched, rects.clone(), &context, None)
+            .expect("partial frame");
+        assert_eq!(not_merged.ocr_slots[1].matched_name, None);
+
+        let unrelated = vec![
+            Some("其它一".to_string()),
+            Some("其它二".to_string()),
+            Some("其它三".to_string()),
+        ];
+        let not_merged_unrelated =
+            prepare_frame_from_matched(&bundle, &matched, rects, &context, Some(&unrelated))
+                .expect("unrelated frame");
+        assert_eq!(not_merged_unrelated.ocr_slots[1].matched_name, None);
+    }
+
+    #[test]
+    fn prepares_stat_shard_selection_as_zero_sample_candidates() {
+        let mut heroes = BTreeMap::new();
+        heroes.insert(
+            "99".to_string(),
+            HeroInfo {
+                id: "99".to_string(),
+                name: "拉克丝".to_string(),
+                title: String::new(),
+                games: 100,
+                wins: 50,
+                win_rate: 0.5,
+                pick_rate: 0.0,
+                rank: 1,
+                low_sample: false,
+                core_builds: Vec::new(),
+            },
+        );
+        let bundle = KnowledgeBundle {
+            meta: BundleMeta {
+                patch: "test".to_string(),
+                seq: 1,
+                snapshot_at: None,
+                source_path: "test".to_string(),
+                hero_count: 1,
+                augment_count: 0,
+                described_augment_count: 0,
+            },
+            heroes,
+            items: BTreeMap::new(),
+            item_icons: BTreeMap::new(),
+            augments: BTreeMap::new(),
+            hero_augments: BTreeMap::new(),
+            top_hero_augments: BTreeMap::new(),
+        };
+        let context = LiveMatchContext {
+            source: "test".to_string(),
+            phase: "InProgress".to_string(),
+            game_mode: "KIWI".to_string(),
+            game_time_secs: 30,
+            level: 5,
+            hero: Some("拉克丝".to_string()),
+            enemies: Vec::new(),
+            picked_augments: Vec::new(),
+        };
+        let rect = PixelRect { x: 0, y: 0, width: 10, height: 10 };
+        let recognized = vec![
+            RecognizedSlot {
+                slot: 0,
+                text: "技能急速碎片".to_string(),
+                confidence: 0.99,
+                rect,
+            },
+            RecognizedSlot {
+                slot: 1,
+                text: "力量碎片".to_string(),
+                confidence: 0.98,
+                rect,
+            },
+            RecognizedSlot {
+                slot: 2,
+                text: "魔法抗性碎片".to_string(),
+                confidence: 0.97,
+                rect,
+            },
+        ];
+        let prepared = prepare_frame_from_recognized(&bundle, &recognized, &context, None)
+            .expect("shard frame");
+        assert_eq!(prepared.ranked.len(), 3);
+        assert_eq!(prepared.ranked[0].augment_id, "shard:ah");
+        assert_eq!(prepared.ranked[1].augment_id, "shard:hybrid_ad_ap");
+        assert_eq!(prepared.ranked[2].augment_id, "shard:mr");
+        assert_eq!(prepared.ranked[0].rarity, STAT_SHARD_RARITY);
+        assert_eq!(prepared.ranked[0].all_games, 0);
+        assert_eq!(prepared.ocr_slots[0].matched_name.as_deref(), Some("技能急速碎片"));
+        assert!(prepared.combo_key.starts_with("shard:ah|shard:hybrid_ad_ap|shard:mr|99"));
+        let summary = build_local_summary(
+            &prepared.hero.name,
+            prepared.hero.win_rate,
+            &prepared.hero.core_builds,
+            &prepared.ranked,
+        )
+        .expect("shard summary");
+        assert!(summary.pick.is_empty());
+        assert!(!summary.should_reroll);
+    }
+
+    #[test]
     fn offline_auto_pipeline_recognizes_both_fixtures_and_builds_local_summary() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let cache_path = root.join("data/cache/knowledge_bundle.json");
@@ -1112,7 +1481,7 @@ mod tests {
         for file_name in ["sample_1080p.png", "sample_3440x1440.png"] {
             let image = load_image(&root.join("fixtures").join(file_name)).expect("load fixture image");
             let prepared =
-                prepare_frame_auto(&bundle, &engine, None, &image, &layout_dir, &context)
+                prepare_frame_auto(&bundle, &engine, None, &image, &layout_dir, &context, None)
                     .expect("prepare auto");
             assert_eq!(prepared.hero.name, "拉克丝");
             assert_eq!(prepared.ranked.len(), 3);

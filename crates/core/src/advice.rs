@@ -22,6 +22,17 @@ pub fn build_local_summary(
     ranked: &[CandidateScore],
 ) -> Option<LocalFallbackSummary> {
     let best = ranked.first()?;
+    if ranked
+        .iter()
+        .all(|candidate| candidate.augment_id.starts_with("shard:"))
+    {
+        return Some(LocalFallbackSummary {
+            pick: String::new(),
+            should_reroll: false,
+            headline: "属性碎片三选一 · 暂无胜率样本".to_string(),
+            detail: "请结合英雄属性与卡面效果选择".to_string(),
+        });
+    }
     let with_samples: Vec<&CandidateScore> =
         ranked.iter().filter(|item| item.all_games > 0).collect();
     let all_traps = !with_samples.is_empty()
