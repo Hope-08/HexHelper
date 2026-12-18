@@ -68,6 +68,7 @@ pub struct AppState {
     pub root: PathBuf,
     pub dev_fallback: bool,
     pub bundle_path: PathBuf,
+    pub assets_dir: PathBuf,
     pub layout_dir: PathBuf,
     pub ocr_dir: PathBuf,
     pub fixtures_dir: PathBuf,
@@ -79,6 +80,7 @@ pub struct AppState {
     pub last_frame: Arc<Mutex<Option<Arc<CachedFrame>>>>,
     pub calibration_frame: Arc<Mutex<Option<Arc<CachedFrame>>>>,
     pub click_through: Arc<AtomicBool>,
+    pub hud_mode: Arc<Mutex<String>>,
     pub gate: Arc<AnalysisGate>,
     pub hotkeys: Arc<Mutex<HotkeyConfig>>,
 }
@@ -88,6 +90,7 @@ impl AppState {
         let portable = detect_portable_root();
         let root = portable.root;
         let bundle_path = root.join("data").join("cache").join("knowledge_bundle.json");
+        let assets_dir = root.join("data").join("cache").join("assets");
         let layout_dir = root.join("data");
         let ocr_dir = root.join("data").join("models").join("ocr");
         let fixtures_dir = root.join("fixtures");
@@ -106,6 +109,7 @@ impl AppState {
             root,
             dev_fallback: portable.dev_fallback,
             bundle_path,
+            assets_dir,
             layout_dir,
             ocr_dir,
             fixtures_dir,
@@ -117,6 +121,7 @@ impl AppState {
             last_frame: Arc::new(Mutex::new(None)),
             calibration_frame: Arc::new(Mutex::new(None)),
             click_through: Arc::new(AtomicBool::new(false)),
+            hud_mode: Arc::new(Mutex::new("hud".to_string())),
             gate: Arc::new(AnalysisGate::default()),
             hotkeys: Arc::new(Mutex::new(hotkeys)),
         };

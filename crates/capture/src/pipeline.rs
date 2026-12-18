@@ -104,6 +104,7 @@ mod tests {
                     name: name.to_string(),
                     rarity: rarity.to_string(),
                     description: String::new(),
+                    icon_path: String::new(),
                 },
             );
         }
@@ -119,6 +120,7 @@ mod tests {
             },
             heroes: BTreeMap::new(),
             items: BTreeMap::new(),
+            item_icons: BTreeMap::new(),
             augments,
             hero_augments: BTreeMap::new(),
             top_hero_augments: BTreeMap::new(),

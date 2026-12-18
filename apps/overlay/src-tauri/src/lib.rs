@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod assets;
 pub mod calibration;
 pub mod commands;
 pub mod hotkeys;
@@ -8,7 +9,7 @@ pub mod settings;
 pub mod state;
 
 use hexhelper_core::HotkeyConfig;
-use tauri::{LogicalSize, Manager, PhysicalPosition};
+use tauri::Manager;
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::hotkeys::HotkeyAction;
@@ -75,36 +76,7 @@ pub fn run() {
             *state.hotkeys.lock().unwrap() = initial_hotkeys;
             app.manage(state);
             if let Some(window) = app.get_webview_window("main") {
-                // 适配不同 DPI 缩放：初始高度不超过当前显示器逻辑高度的 760，并居中显示。
-                let monitor = window
-                    .current_monitor()
-                    .ok()
-                    .flatten()
-                    .or_else(|| window.primary_monitor().ok().flatten())
-                    .or_else(|| {
-                        window
-                            .available_monitors()
-                            .ok()
-                            .and_then(|mut monitors| monitors.drain(..).next())
-                    });
-                if let Some(monitor) = monitor {
-                    let scale = monitor.scale_factor();
-                    let logical_width = monitor.size().width as f64 / scale;
-                    let logical_height = monitor.size().height as f64 / scale;
-                    let width = 480.0_f64.min((logical_width - 24.0).max(360.0));
-                    let height = 760.0_f64.min((logical_height - 40.0).max(380.0));
-                    let _ = window.set_size(LogicalSize::new(width, height));
-                    let physical_width = width * scale;
-                    let physical_height = height * scale;
-                    let x = monitor.position().x as f64
-                        + (monitor.size().width as f64 - physical_width).max(0.0) / 2.0;
-                    let y = monitor.position().y as f64
-                        + (monitor.size().height as f64 - physical_height).max(0.0) / 2.0;
-                    let _ = window.set_position(PhysicalPosition::new(
-                        x.round() as i32,
-                        y.round() as i32,
-                    ));
-                }
+                service::apply_window_hud_geometry(&window, "hud");
                 let _ = window.set_ignore_cursor_events(false);
                 let _ = window.set_always_on_top(true);
             }
@@ -120,6 +92,8 @@ pub fn run() {
             commands::toggle_click_through,
             commands::set_click_through,
             commands::toggle_visibility,
+            commands::set_hud_mode,
+            commands::resolve_game_assets,
             commands::get_settings,
             commands::save_settings,
             commands::test_llm_connection,

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ pub struct Bootstrap {
     pub fixtures_dir: String,
     pub mode: service::ModeView,
     pub click_through: bool,
+    pub hud_mode: String,
     pub hotkeys: HotkeyConfig,
     pub status: StatusView,
 }
@@ -107,6 +109,7 @@ pub struct SaveLayoutResult {
 pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
     let mode = state.mode.lock().unwrap().clone();
     let click_through = state.click_through.load(Ordering::SeqCst);
+    let hud_mode = state.hud_mode.lock().unwrap().clone();
     let hotkeys = state.hotkeys.lock().unwrap().clone();
     Bootstrap {
         portable_root: state.root.display().to_string(),
@@ -115,6 +118,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
         fixtures_dir: state.fixtures_dir.display().to_string(),
         mode: mode_view(&mode),
         click_through,
+        hud_mode,
         hotkeys,
         status: status_view(&state),
     }
@@ -223,6 +227,20 @@ pub fn set_click_through(app: AppHandle, enabled: bool) -> Result<bool, String> 
 #[tauri::command]
 pub fn toggle_visibility(app: AppHandle) -> Result<bool, String> {
     service::toggle_visibility(&app)
+}
+
+#[tauri::command]
+pub fn set_hud_mode(app: AppHandle, mode: String) -> Result<String, String> {
+    service::set_hud_mode(&app, &mode)
+}
+
+#[tauri::command]
+pub async fn resolve_game_assets(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let dir = state.assets_dir.clone();
+    Ok(crate::assets::resolve_assets(&dir, paths).await)
 }
 
 #[tauri::command]

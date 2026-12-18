@@ -4,6 +4,7 @@ import type {
   CalibrationOcrResult,
   CalibrationView,
   FastLayerPayload,
+  HudMode,
   LoadCalibrationRequest,
   ModeRequest,
   ModeView,
@@ -41,6 +42,9 @@ export const api = {
   setClickThrough: (enabled: boolean) =>
     call<boolean>("set_click_through", { enabled }),
   toggleVisibility: () => call<boolean>("toggle_visibility"),
+  setHudMode: (mode: HudMode) => call<string>("set_hud_mode", { mode }),
+  resolveGameAssets: (paths: string[]) =>
+    call<Record<string, string>>("resolve_game_assets", { paths }),
   getSettings: () => call<SettingsView>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) =>
     call<SettingsView>("save_settings", { request }),

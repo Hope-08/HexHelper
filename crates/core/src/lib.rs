@@ -7,8 +7,9 @@ pub mod ranker;
 mod test_support;
 
 pub use data::{
-    fetch_bundle, load_bundle, sync_and_save, AugmentInfo, AugmentStat, BundleMeta, CoreBuild,
-    DataError, HeroInfo, KnowledgeBundle, SyncSource, DEFAULT_CACHE_PATH,
+    fetch_bundle, load_bundle, normalize_cdragon_asset_path, sync_and_save, AugmentInfo,
+    AugmentStat, BundleMeta, CoreBuild, DataError, HeroInfo, KnowledgeBundle, SyncSource,
+    DEFAULT_CACHE_PATH, DEFAULT_CDRAGON_BASE,
 };
 pub use advice::{build_advice_request, resolve_hero_display};
 pub use llm::{

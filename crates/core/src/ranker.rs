@@ -46,6 +46,8 @@ pub struct CandidateScore {
     pub augment_name: String,
     pub rarity: String,
     pub description: String,
+    #[serde(default)]
+    pub icon_path: String,
     pub match_score: f64,
     pub all_games: u64,
     pub all_wins: u64,
@@ -380,6 +382,7 @@ fn score_candidate(
         augment_name: resolved.name.clone(),
         rarity: resolved.rarity.clone(),
         description: augment.description.clone(),
+        icon_path: augment.icon_path.clone(),
         match_score: resolved.match_score,
         all_games: all_stat.games,
         all_wins: all_stat.wins,
@@ -472,6 +475,7 @@ mod tests {
                     name: name.to_string(),
                     rarity: rarity.to_string(),
                     description: String::new(),
+                    icon_path: String::new(),
                 },
             );
         }
@@ -512,6 +516,7 @@ mod tests {
             },
             heroes,
             items: BTreeMap::new(),
+            item_icons: BTreeMap::new(),
             augments,
             hero_augments,
             top_hero_augments: hero_top,

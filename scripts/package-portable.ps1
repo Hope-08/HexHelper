@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$SkipBuild
 )
@@ -50,33 +50,33 @@ HexHelper 绿色便携版 使用说明
    支持 Windows 10/11 x64（Win11 自带 WebView2 运行时）。
 
 2. 首次配置
-   - 打开「设置与维护」：点击「一键同步最新数据」和「检查/下载 OCR 模型」。
-   - 模型设置：可视化填写 5 种协议（openai_chat / openai_responses / anthropic / gemini / ollama）的
-     base_url、api_key、model、max_tokens、reasoning_effort、timeout_ms，并可保存与测试连接。
+   - 点击顶栏齿轮图标打开「设置与源计划配色」：可一键切换 源计划·暗蚀 / 炙焰 / 寒锋 主题，
+     并点击「更新最新胜率与图标」和「检查 / 下载识图组件」。
+   - AI 选卡顾问：支持 5 种接口协议（OpenAI 兼容 / OpenAI 新版接口 / Claude / Gemini / Ollama），
+     可填写接口地址、API 密钥、模型名称、思考模式与回答字数上限，保存后可点击「测一下能不能连上」。
    - 配置优先级：config.local.json > config.json > config.example.json。
      界面保存默认写入便携目录下已存在的 config.local.json，否则写入 config.json；
      绝不修改 config.example.json。
 
-3. 全局热键（默认，可在设置页修改）
-   - F8  触发识卡分析（先出极速层，异步刷新聪明层）
-   - F9  切换鼠标穿透 / 交互模式
-   - F10 显示 / 隐藏悬浮窗
+3. 快捷键（默认，可在设置抽屉修改）
+   - F8  识别海克斯（收起态时自动展开横向三列战卡，先出大数据排名，再补齐 AI 建议）
+   - F9  切换鼠标点穿透 / 可点击模式
+   - F10 收起为屏幕顶部光刃胶囊 / 重新展开横向战卡
 
 4. 使用模式
-   - 实机模式：依次尝试 127.0.0.1:2999 局内只读接口 -> 只读 LCU -> 外部窗口截屏。
-     未开局时会给出友好提示，不会进行任何内存读写、注入或模拟输入。
-   - 离线回放模式：内置 1080p / 3440x1440 样本（便携目录含 fixtures 时可用），
-     也支持输入自定义截图路径与 allgamedata 样本路径，完整走 ONNX OCR -> Wilson -> 可选 LLM 链路。
-   - 候选卡支持「标记已选」加入本局 picked_augments，并可「新对局清空已选」。
+   - 游戏实机：依次读取 127.0.0.1:2999 局内只读接口 -> 只读 LCU -> 外部窗口截屏。
+     未开局时会给出温和提示，绝不进行任何内存读写、注入或模拟输入。
+   - 模拟体验：在待机空态或「框选对齐」抽屉中可直接体验 1080p / 21:9 示例画面（便携目录含 fixtures 时可用），
+     并支持在卡片上标记「已拿」以及在顶栏一键清空开新局。
 
-5. 红框校准
-   打开「红框校准」载入最近帧或样本图，拖拽 3 个红框移动与调整宽高，
-   实时换算中心锚点 × 高度基准 NormRect；支持即时试跑 OCR、恢复默认，
-   保存到便携目录 data/layout_{W}x{H}.json。
+5. 框选对齐
+   点击顶栏准星图标打开「框选对齐」，拖动 3 个红框套住三张卡标题，
+   点击「测一下能不能认准」验证后，点「记住这个位置」写入 data/layout_{W}x{H}.json。
 
 6. 数据与隐私
-   - 运行时自动生成 data/cache/knowledge_bundle.json、data/models/ocr/、data/layout_*.json。
-   - config.local.json / config.json 可能包含 API Key，请勿分享或再次打包。
+   - 运行时自动生成 data/cache/knowledge_bundle.json、data/cache/assets/（英雄/装备/海克斯图标缓存）、
+     data/models/ocr/、data/layout_*.json。
+   - config.local.json / config.json 可能包含 API 密钥，请勿分享或再次打包。
    - 本工具仅使用官方只读局内接口、只读 LCU GET 与外部截屏，符合安全红线。
 "@
 $readmePath = Join-Path $outDir "使用说明.txt"

@@ -9,12 +9,23 @@ export type ReasoningEffort = "none" | "low" | "medium" | "high";
 
 export type TagKey = "high_elo_gem" | "low_sample" | "trap_warning";
 
+export type HudMode = "dock" | "hud" | "drawer";
+
+export type ProjectTheme = "eclipse" | "ember" | "frost";
+
+export interface FastItemView {
+  id: string;
+  name: string;
+  icon_path: string;
+}
+
 export interface CandidateScore {
   query: string;
   augment_id: string;
   augment_name: string;
   rarity: string;
   description: string;
+  icon_path: string;
   match_score: number;
   all_games: number;
   all_wins: number;
@@ -32,7 +43,9 @@ export interface FastHeroView {
   name: string;
   title: string;
   win_rate: number;
+  icon_path: string;
   core_builds: string[][];
+  core_build_items: FastItemView[];
 }
 
 export interface OcrSlotView {
@@ -88,6 +101,7 @@ export interface AnalysisErrorPayload {
 export interface OverlayStatePayload {
   click_through: boolean;
   visible: boolean;
+  hud_mode: HudMode | string;
 }
 
 export interface AppNoticePayload {
@@ -139,6 +153,7 @@ export interface Bootstrap {
   fixtures_dir: string;
   mode: ModeView;
   click_through: boolean;
+  hud_mode: HudMode | string;
   hotkeys: HotkeyConfig;
   status: StatusView;
 }

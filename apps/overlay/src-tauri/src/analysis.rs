@@ -100,12 +100,21 @@ pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct FastItemView {
+    pub id: String,
+    pub name: String,
+    pub icon_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FastHeroView {
     pub id: String,
     pub name: String,
     pub title: String,
     pub win_rate: f64,
+    pub icon_path: String,
     pub core_builds: Vec<Vec<String>>,
+    pub core_build_items: Vec<FastItemView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +171,7 @@ pub struct AppNoticePayload {
 pub struct OverlayStatePayload {
     pub click_through: bool,
     pub visible: bool,
+    pub hud_mode: String,
 }
 
 #[cfg(test)]

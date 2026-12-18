@@ -129,6 +129,8 @@ pub struct AugmentInfo {
     pub rarity: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub icon_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -137,6 +139,8 @@ pub struct KnowledgeBundle {
     pub heroes: BTreeMap<String, HeroInfo>,
     #[serde(default)]
     pub items: BTreeMap<String, String>,
+    #[serde(default)]
+    pub item_icons: BTreeMap<String, String>,
     pub augments: BTreeMap<String, AugmentInfo>,
     pub hero_augments: BTreeMap<String, BTreeMap<String, AugmentStat>>,
     pub top_hero_augments: BTreeMap<String, BTreeMap<String, AugmentStat>>,
@@ -178,13 +182,17 @@ struct RawAugment {
     rarity: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct CdragonAugment {
     id: u32,
     augment_name_id: String,
     #[serde(rename = "nameTRA")]
     name_tra: String,
+    #[serde(default)]
+    augment_large_icon_path: String,
+    #[serde(default)]
+    augment_small_icon_path: String,
 }
 
 #[derive(Deserialize)]
@@ -193,10 +201,27 @@ struct StringTableFile {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CdragonItem {
     id: u32,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    icon_path: String,
+}
+
+/// 将 CommunityDragon 内部路径规整为可直接拼接 `global/default/` 的小写相对路径。
+pub fn normalize_cdragon_asset_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed
+        .strip_prefix("/lol-game-data/assets/")
+        .or_else(|| trimmed.strip_prefix("lol-game-data/assets/"))
+        .unwrap_or(trimmed)
+        .trim_start_matches('/');
+    stripped.to_ascii_lowercase()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -348,11 +373,18 @@ fn build_bundle(
         ));
     }
 
-    let items = raw_items
-        .into_iter()
-        .filter(|item| !item.name.trim().is_empty())
-        .map(|item| (item.id.to_string(), item.name.trim().to_string()))
-        .collect::<BTreeMap<_, _>>();
+    let mut items = BTreeMap::new();
+    let mut item_icons = BTreeMap::new();
+    for item in raw_items {
+        let id = item.id.to_string();
+        if !item.name.trim().is_empty() {
+            items.insert(id.clone(), item.name.trim().to_string());
+        }
+        let icon = normalize_cdragon_asset_path(&item.icon_path);
+        if !icon.is_empty() {
+            item_icons.insert(id, icon);
+        }
+    }
 
     let description_index = DescriptionIndex::new(
         &cherry,
@@ -388,11 +420,23 @@ fn build_bundle(
     let augments = raw_augments
         .into_iter()
         .map(|(id, raw)| {
-            let description = id
+            let cdragon_entry = id
                 .parse::<u32>()
                 .ok()
                 .and_then(|numeric_id| cdragon_by_id.get(&numeric_id))
+                .copied();
+            let description = cdragon_entry
                 .and_then(|cdragon| description_index.lookup(cdragon))
+                .unwrap_or_default();
+            let icon_path = cdragon_entry
+                .map(|cdragon| {
+                    let raw_icon = if !cdragon.augment_large_icon_path.trim().is_empty() {
+                        &cdragon.augment_large_icon_path
+                    } else {
+                        &cdragon.augment_small_icon_path
+                    };
+                    normalize_cdragon_asset_path(raw_icon)
+                })
                 .unwrap_or_default();
             if !description.is_empty() {
                 described += 1;
@@ -404,6 +448,7 @@ fn build_bundle(
                     name: raw.name,
                     rarity: raw.rarity,
                     description,
+                    icon_path,
                 },
             )
         })
@@ -423,6 +468,7 @@ fn build_bundle(
         meta,
         heroes,
         items,
+        item_icons,
         augments,
         hero_augments,
         top_hero_augments,
@@ -1052,16 +1098,19 @@ mod tests {
                 id: 1058,
                 augment_name_id: "ARAM_MysticPunch".to_string(),
                 name_tra: "秘术冲拳".to_string(),
+                ..Default::default()
             },
             CdragonAugment {
                 id: 1388,
                 augment_name_id: "InfiniteRecursion".to_string(),
                 name_tra: "无限循环往复".to_string(),
+                ..Default::default()
             },
             CdragonAugment {
                 id: 2100,
                 augment_name_id: "ARAM_SpecializedRecursion".to_string(),
                 name_tra: "急速之追求".to_string(),
+                ..Default::default()
             },
         ];
         let augment_values = HashMap::new();
@@ -1093,6 +1142,7 @@ mod tests {
             id: 1388,
             augment_name_id: "ARAM_InfiniteRecursion".to_string(),
             name_tra: "无限循环往复".to_string(),
+            ..Default::default()
         }];
         let mut augment_values = HashMap::new();
         let mut values = AugmentValues::default();
@@ -1133,6 +1183,7 @@ mod tests {
             id: 3170,
             augment_name_id: "GoH_PentakillAug_Q".to_string(),
             name_tra: "重型".to_string(),
+            ..Default::default()
         }];
         let augment_values = HashMap::new();
         let arena_values = HashMap::new();

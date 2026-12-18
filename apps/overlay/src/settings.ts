@@ -1,9 +1,18 @@
 import { api } from "./api";
-import { esc, formatBytes, formatNumber, protocolLabel, requireElement } from "./dom";
+import {
+  applyTheme,
+  esc,
+  formatBytes,
+  formatNumber,
+  loadSavedTheme,
+  protocolLabel,
+  requireElement,
+} from "./dom";
 import type {
   HotkeyConfig,
   ProfileTemplate,
   ProfileView,
+  ProjectTheme,
   Protocol,
   ReasoningEffort,
   SaveSettingsRequest,
@@ -14,6 +23,7 @@ import type {
 export interface SettingsCallbacks {
   onStatusChange(status: StatusView): void;
   onHotkeysSaved(hotkeys: HotkeyConfig): void;
+  onThemeChange(theme: ProjectTheme): void;
 }
 
 export interface SettingsController {
@@ -52,11 +62,17 @@ const PROTOCOLS: Protocol[] = [
 ];
 
 const EFFORTS: Array<{ value: ReasoningEffort | ""; label: string }> = [
-  { value: "", label: "默认" },
-  { value: "none", label: "none（极速关闭思考）" },
-  { value: "low", label: "low" },
-  { value: "medium", label: "medium" },
-  { value: "high", label: "high" },
+  { value: "", label: "跟随默认" },
+  { value: "none", label: "关闭思考（最快）" },
+  { value: "low", label: "轻度思考" },
+  { value: "medium", label: "适中思考" },
+  { value: "high", label: "深度思考" },
+];
+
+const THEMES: Array<{ id: ProjectTheme; label: string; dot: string }> = [
+  { id: "eclipse", label: "源计划·暗蚀", dot: "#ff2a85" },
+  { id: "ember", label: "源计划·炙焰", dot: "#ff5a1f" },
+  { id: "frost", label: "源计划·寒锋", dot: "#00e5ff" },
 ];
 
 function messageOf(error: unknown): string {
@@ -117,6 +133,7 @@ export function createSettingsView(
   callbacks: SettingsCallbacks,
 ): SettingsController {
   let status: StatusView = initialStatus;
+  let currentTheme: ProjectTheme = loadSavedTheme();
   let view: SettingsView | null = null;
   let draft: Draft | null = null;
   let selectedProfileIndex = 0;
@@ -130,51 +147,63 @@ export function createSettingsView(
   let maintenanceMessage: { text: string; kind: "info" | "error" | "success" } | null = null;
 
   const element = document.createElement("div");
-  element.className = "view";
-  element.id = "view-settings";
+  element.className = "drawer-body settings-grid";
   element.innerHTML = `
-    <section class="hx-panel">
-      <div class="sec-head">
-        <span class="sec-title">数据与 OCR 模型</span>
-        <span id="st-patch-meta" class="sec-meta"></span>
-      </div>
-      <div id="st-status" class="maint-grid"></div>
-      <div class="maint-actions">
-        <button id="btn-sync" class="btn small">同步最新数据</button>
-        <button id="btn-ocr" class="btn small">检查 / 下载 OCR</button>
-      </div>
-      <div id="st-maint-message" class="inline-note hidden"></div>
-    </section>
+    <div class="settings-col">
+      <section class="st-block">
+        <div class="st-head">
+          <span class="st-title">源计划主题配色</span>
+          <span class="mono-dim">即时生效</span>
+        </div>
+        <div id="st-themes" class="theme-switcher"></div>
+      </section>
 
-    <section class="hx-panel">
-      <div class="sec-head">
-        <span class="sec-title">聪明层模型配置</span>
-        <span id="st-config-path" class="sec-meta"></span>
-      </div>
-      <div id="st-llm-top"></div>
-      <div id="st-profile-tabs" class="profile-tabs"></div>
-      <div id="st-profile-editor"></div>
-      <details class="debug-fold compact" id="st-templates-wrap">
-        <summary><span>新增 5 协议模板</span></summary>
-        <div id="st-templates" class="template-pills"></div>
-      </details>
-      <div class="settings-footer">
-        <button id="btn-save-settings" class="btn-hex-primary compact">保存配置</button>
-        <button id="btn-test-llm" class="btn small">保存并测连通</button>
-      </div>
-      <div id="st-settings-message" class="inline-note hidden"></div>
-    </section>
+      <section class="st-block">
+        <div class="st-head">
+          <span class="st-title">胜率库与本地识图</span>
+          <span id="st-patch-meta" class="mono-dim"></span>
+        </div>
+        <div id="st-status" class="maint-stats"></div>
+        <div class="maint-btns">
+          <button type="button" id="btn-sync" class="pill-blade">更新最新胜率与图标</button>
+          <button type="button" id="btn-ocr" class="pill-blade ghost">检查 / 下载识图组件</button>
+        </div>
+        <div id="st-maint-message" class="inline-msg hidden"></div>
+      </section>
 
-    <section class="hx-panel">
-      <div class="sec-head">
-        <span class="sec-title">全局热键</span>
-        <span class="sec-meta">保存后立即生效</span>
-      </div>
-      <div id="st-hotkeys" class="form-grid three"></div>
-      <div id="st-root" class="path-footnote muted"></div>
-    </section>
+      <section class="st-block">
+        <div class="st-head">
+          <span class="st-title">快捷键</span>
+          <span class="mono-dim">保存后马上生效</span>
+        </div>
+        <div id="st-hotkeys" class="hotkey-row"></div>
+        <div id="st-root" class="footnote-path"></div>
+      </section>
+    </div>
+
+    <div class="settings-col">
+      <section class="st-block st-llm-block">
+        <div class="st-head">
+          <span class="st-title">AI 选卡顾问</span>
+          <span id="st-config-path" class="mono-dim"></span>
+        </div>
+        <div id="st-llm-top"></div>
+        <div id="st-profile-tabs" class="prof-tabs"></div>
+        <div id="st-profile-editor"></div>
+        <details class="mini-fold">
+          <summary>新增其他 AI 接口模板（支持 5 大协议）</summary>
+          <div id="st-templates" class="tpl-row"></div>
+        </details>
+        <div class="st-actions">
+          <button type="button" id="btn-save-settings" class="blade-primary">保存设置</button>
+          <button type="button" id="btn-test-llm" class="pill-blade">测一下能不能连上</button>
+        </div>
+        <div id="st-settings-message" class="inline-msg hidden"></div>
+      </section>
+    </div>
   `;
 
+  const themesEl = requireElement<HTMLDivElement>("#st-themes", element);
   const patchMetaEl = requireElement<HTMLSpanElement>("#st-patch-meta", element);
   const rootEl = requireElement<HTMLDivElement>("#st-root", element);
   const statusEl = requireElement<HTMLDivElement>("#st-status", element);
@@ -215,30 +244,41 @@ export function createSettingsView(
     node.classList.remove("hidden");
   }
 
+  function renderThemes(): void {
+    themesEl.innerHTML = THEMES.map(
+      (item) => `
+        <button type="button" class="theme-chip${currentTheme === item.id ? " active" : ""}" data-theme-pick="${item.id}">
+          <span class="theme-dot" style="background:${item.dot};box-shadow:0 0 8px ${item.dot}"></span>
+          <span>${esc(item.label)}</span>
+        </button>
+      `,
+    ).join("");
+  }
+
   function renderStatus(): void {
-    patchMetaEl.textContent = status.patch ? `补丁 ${status.patch}` : "未同步";
-    rootEl.textContent = `便携目录：${status.portable_root}${status.dev_fallback ? "（开发回退）" : ""}`;
+    patchMetaEl.textContent = status.patch ? `版本 ${status.patch}` : "未更新";
+    rootEl.textContent = `数据目录：${status.portable_root}`;
     const bundleText = status.bundle_ready
       ? `${formatNumber(status.hero_count)} 英雄 / ${formatNumber(status.augment_count)} 海克斯`
-      : status.bundle_error ?? "未同步";
+      : "尚未同步";
     const ocrText = status.ocr_ready
-      ? `模型 ${formatBytes(status.ocr_model_bytes)} · ${formatNumber(status.ocr_dict_lines)} 字`
-      : status.ocr_issues[0] || "缺少模型";
+      ? `已就绪 (${formatBytes(status.ocr_model_bytes)})`
+      : status.ocr_issues[0] || "未下载";
 
     statusEl.innerHTML = `
-      <div class="maint-stat">
-        <span class="maint-k">胜率知识库</span>
-        <strong class="${status.bundle_ready ? "ok-text" : "warn-text"}">${esc(bundleText)}</strong>
+      <div class="stat-pill">
+        <span>海克斯胜率库</span>
+        <strong class="${status.bundle_ready ? "ok-txt" : "warn-txt"}">${esc(bundleText)}</strong>
       </div>
-      <div class="maint-stat">
-        <span class="maint-k">本地 ONNX OCR</span>
-        <strong class="${status.ocr_ready ? "ok-text" : "warn-text"}">${esc(ocrText)}</strong>
+      <div class="stat-pill">
+        <span>本地识图组件</span>
+        <strong class="${status.ocr_ready ? "ok-txt" : "warn-txt"}">${esc(ocrText)}</strong>
       </div>
     `;
     syncButton.disabled = syncBusy;
-    syncButton.textContent = syncBusy ? "同步中…" : "同步最新数据";
+    syncButton.textContent = syncBusy ? "更新中…" : "更新最新胜率与图标";
     ocrButton.disabled = ocrBusy;
-    ocrButton.textContent = ocrBusy ? "下载中…" : "检查 / 下载 OCR";
+    ocrButton.textContent = ocrBusy ? "下载中…" : "检查 / 下载识图组件";
     renderMessage(maintMessageEl, maintenanceMessage);
   }
 
@@ -248,15 +288,15 @@ export function createSettingsView(
       return;
     }
     llmTopEl.innerHTML = `
-      <div class="llm-global-row">
-        <label class="toggle-wrap">
+      <div class="llm-bar">
+        <label class="check-row">
           <input id="st-enabled" type="checkbox" ${draft.enabled ? "checked" : ""} />
-          <span>启用聪明层</span>
+          <span>开启 AI 选卡建议</span>
         </label>
-        <label class="inline-field">
-          <span>全局超时</span>
-          <input id="st-timeout" type="number" min="1" step="500" value="${draft.timeout_ms}" />
-          <span class="muted">ms</span>
+        <label class="timeout-field">
+          <span>超时上限</span>
+          <input id="st-timeout" type="number" min="1000" step="1000" value="${draft.timeout_ms}" />
+          <span class="mono-dim">ms</span>
         </label>
       </div>
     `;
@@ -270,7 +310,7 @@ export function createSettingsView(
     templatesEl.innerHTML = view.templates
       .map(
         (template: ProfileTemplate, index: number) =>
-          `<button class="pill-btn" data-add-template="${index}">+ ${esc(
+          `<button type="button" class="pill-blade sm" data-add-template="${index}">+ ${esc(
             protocolLabel(template.protocol),
           )}</button>`,
       )
@@ -291,8 +331,8 @@ export function createSettingsView(
         const isEditing = index === selectedProfileIndex;
         const isActive = profile.name === currentDraft.active_profile;
         return `
-          <button class="prof-tab${isEditing ? " editing" : ""}${isActive ? " active-prof" : ""}" data-select-profile="${index}">
-            ${isActive ? `<span class="active-dot" title="当前使用中"></span>` : ""}
+          <button type="button" class="prof-chip${isEditing ? " editing" : ""}${isActive ? " active" : ""}" data-select-profile="${index}">
+            ${isActive ? `<span class="live-dot"></span>` : ""}
             <span>${esc(profile.name)}</span>
           </button>
         `;
@@ -307,14 +347,14 @@ export function createSettingsView(
     const keyStatus = profile.clear_api_key
       ? "保存后清除"
       : profile.api_key_input.trim() !== ""
-        ? "待保存新 Key"
+        ? "待保存新密钥"
         : profile.has_api_key
           ? profile.api_key_masked
-          : "未配置";
+          : "未填写";
     const placeholderKey =
       profile.has_api_key && !profile.clear_api_key
         ? `留空保持不变（${profile.api_key_masked}）`
-        : "输入 API Key";
+        : "粘贴 API 密钥";
 
     const protocolOptions = PROTOCOLS.map(
       (protocol) =>
@@ -330,56 +370,56 @@ export function createSettingsView(
     ).join("");
 
     profileEditorEl.innerHTML = `
-      <div class="profile-editor" data-profile-card="${index}">
-        <div class="editor-bar">
-          <div class="editor-title">
+      <div class="prof-box">
+        <div class="prof-head">
+          <div class="prof-title">
             <strong>${esc(profile.name)}</strong>
             ${
               isActive
-                ? `<span class="active-tag">当前生效</span>`
-                : `<button class="pill-btn accent" data-activate-profile="${index}">设为生效</button>`
+                ? `<span class="use-badge">使用中</span>`
+                : `<button type="button" class="pill-blade sm" data-activate-profile="${index}">改用这个</button>`
             }
           </div>
           ${
             canRemove
-              ? `<button class="link-btn danger" data-remove-profile="${index}">删除</button>`
+              ? `<button type="button" class="text-btn danger" data-remove-profile="${index}">删除</button>`
               : ""
           }
         </div>
-        <div class="form-grid two">
-          <label>协议
+        <div class="st-form">
+          <label>接口协议
             <select data-field="protocol" data-profile-index="${index}">${protocolOptions}</select>
           </label>
-          <label>模型名
+          <label>模型名称
             <input data-field="model" data-profile-index="${index}" type="text" value="${esc(
               profile.model,
             )}" spellcheck="false" />
           </label>
-          <label class="span-2">接口地址 (base_url)
+          <label class="span-2">接口地址
             <input data-field="base_url" data-profile-index="${index}" type="text" value="${esc(
               profile.base_url,
             )}" placeholder="留空使用官方默认地址" spellcheck="false" />
           </label>
-          <label class="span-2">API Key
-            <input data-field="api_key_input" data-profile-index="${index}" type="password" value="${esc(
-              profile.api_key_input,
-            )}" placeholder="${esc(placeholderKey)}" autocomplete="off" spellcheck="false" />
+          <label class="span-2">API 密钥
+            <div class="key-input-row">
+              <input data-field="api_key_input" data-profile-index="${index}" type="password" value="${esc(
+                profile.api_key_input,
+              )}" placeholder="${esc(placeholderKey)}" autocomplete="off" spellcheck="false" />
+              ${
+                profile.has_api_key && !profile.clear_api_key
+                  ? `<button type="button" class="text-btn" data-clear-key="${index}">清除</button>`
+                  : ""
+              }
+            </div>
+            <span class="key-status mono-dim">状态：${esc(keyStatus)}</span>
           </label>
-          <div class="span-2 key-row">
-            <span class="muted key-status">状态：${esc(keyStatus)}</span>
-            ${
-              profile.has_api_key && !profile.clear_api_key
-                ? `<button class="link-btn" data-clear-key="${index}">清除 Key</button>`
-                : ""
-            }
-          </div>
-          <label>最大输出 (max_tokens)
-            <input data-field="max_tokens" data-profile-index="${index}" type="number" min="1" step="256" value="${
+          <label>思考模式
+            <select data-field="reasoning_effort" data-profile-index="${index}">${effortOptions}</select>
+          </label>
+          <label>回答字数上限
+            <input data-field="max_tokens" data-profile-index="${index}" type="number" min="256" step="256" value="${
               profile.max_tokens
             }" />
-          </label>
-          <label>思考强度 (reasoning)
-            <select data-field="reasoning_effort" data-profile-index="${index}">${effortOptions}</select>
           </label>
         </div>
       </div>
@@ -392,17 +432,17 @@ export function createSettingsView(
       return;
     }
     hotkeysEl.innerHTML = `
-      <label>触发识卡
+      <label>识别海克斯
         <input data-hotkey="trigger_analyze" type="text" value="${esc(
           draft.hotkeys.trigger_analyze,
         )}" placeholder="F8" spellcheck="false" />
       </label>
-      <label>鼠标穿透
+      <label>鼠标点穿透
         <input data-hotkey="toggle_click_through" type="text" value="${esc(
           draft.hotkeys.toggle_click_through,
         )}" placeholder="F9" spellcheck="false" />
       </label>
-      <label>显隐浮窗
+      <label>收起 / 展开
         <input data-hotkey="toggle_visibility" type="text" value="${esc(
           draft.hotkeys.toggle_visibility,
         )}" placeholder="F10" spellcheck="false" />
@@ -415,11 +455,12 @@ export function createSettingsView(
     renderMessage(settingsMessageEl, settingsMessage);
     saveButton.disabled = saveBusy || testBusy || !draft;
     testButton.disabled = saveBusy || testBusy || !draft;
-    saveButton.textContent = saveBusy ? "保存中…" : "保存配置";
-    testButton.textContent = testBusy ? "测试中…" : "保存并测连通";
+    saveButton.textContent = saveBusy ? "保存中…" : "保存设置";
+    testButton.textContent = testBusy ? "测试中…" : "测一下能不能连上";
   }
 
   function renderAll(): void {
+    renderThemes();
     renderStatus();
     renderLlmTop();
     renderTemplates();
@@ -447,7 +488,7 @@ export function createSettingsView(
       loaded = true;
       renderAll();
     } catch (error) {
-      settingsMessage = { text: `读取配置失败：${messageOf(error)}`, kind: "error" };
+      settingsMessage = { text: `读取设置失败：${messageOf(error)}`, kind: "error" };
       renderSettingsHeader();
     } finally {
       loading = false;
@@ -480,10 +521,7 @@ export function createSettingsView(
       syncSelectedIndex();
       callbacks.onHotkeysSaved(saved.hotkeys);
       if (showMessage) {
-        settingsMessage = {
-          text: `配置已保存，全局热键已更新`,
-          kind: "success",
-        };
+        settingsMessage = { text: "设置已保存，快捷键已生效", kind: "success" };
       }
       try {
         await refreshStatusOnly();
@@ -532,7 +570,7 @@ export function createSettingsView(
       status = next;
       callbacks.onStatusChange(next);
       maintenanceMessage = {
-        text: `已同步补丁 ${next.patch ?? "-"}（${formatNumber(next.hero_count)} 英雄 / ${formatNumber(
+        text: `已更新到 ${next.patch ?? "-"}（${formatNumber(next.hero_count)} 英雄 / ${formatNumber(
           next.augment_count,
         )} 海克斯）`,
         kind: "success",
@@ -556,17 +594,14 @@ export function createSettingsView(
       callbacks.onStatusChange(result.status);
       if (result.downloaded.length > 0) {
         maintenanceMessage = {
-          text: `OCR 模型下载完成（${result.downloaded.join("、")}）`,
+          text: `识图组件下载完成（${result.downloaded.join("、")}）`,
           kind: "success",
         };
       } else if (result.status.ocr_ready) {
-        maintenanceMessage = {
-          text: "本地 OCR 模型校验就绪",
-          kind: "success",
-        };
+        maintenanceMessage = { text: "本地识图组件完整可用", kind: "success" };
       } else {
         maintenanceMessage = {
-          text: `OCR 未就绪：${result.status.ocr_issues.join("；")}`,
+          text: `识图组件未就绪：${result.status.ocr_issues.join("；")}`,
           kind: "error",
         };
       }
@@ -595,7 +630,7 @@ export function createSettingsView(
       base_url: template.base_url,
       api_key_input: "",
       clear_api_key: false,
-      api_key_masked: "未配置",
+      api_key_masked: "未填写",
       has_api_key: false,
       model: template.model,
       max_tokens: template.max_tokens,
@@ -603,10 +638,7 @@ export function createSettingsView(
       timeout_ms: null,
     });
     selectedProfileIndex = draft.profiles.length - 1;
-    settingsMessage = {
-      text: `已新增配置 ${name}，填写密钥后点击保存`,
-      kind: "info",
-    };
+    settingsMessage = { text: `已新增 ${name}，填完密钥点保存即可`, kind: "info" };
     renderProfileTabsAndEditor();
     renderSettingsHeader();
   }
@@ -619,10 +651,10 @@ export function createSettingsView(
     const text = profile.clear_api_key
       ? "保存后清除"
       : profile.api_key_input.trim() !== ""
-        ? "待保存新 Key"
+        ? "待保存新密钥"
         : profile.has_api_key
           ? profile.api_key_masked
-          : "未配置";
+          : "未填写";
     statusNode.textContent = `状态：${text}`;
   }
 
@@ -662,6 +694,18 @@ export function createSettingsView(
         break;
     }
   }
+
+  themesEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const btn = target.closest<HTMLButtonElement>("[data-theme-pick]");
+    const next = btn?.dataset.themePick;
+    if (next === "eclipse" || next === "ember" || next === "frost") {
+      currentTheme = next;
+      applyTheme(next);
+      callbacks.onThemeChange(next);
+      renderThemes();
+    }
+  });
 
   profileTabsEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;

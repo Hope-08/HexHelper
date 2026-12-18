@@ -4,13 +4,19 @@ import type {
   CalibrationOcrResult,
   CalibrationView,
   LayoutConfig,
+  ModeView,
   NormRect,
   PixelBox,
 } from "./types";
 
+export interface CalibrationCallbacks {
+  onModeReplay(preset: string): Promise<void>;
+  onSwitchLive(): Promise<void>;
+}
+
 export interface CalibrationController {
   element: HTMLElement;
-  onShow(): void;
+  onShow(mode: ModeView): void;
 }
 
 interface DragState {
@@ -44,22 +50,14 @@ function layoutToBoxes(layout: LayoutConfig, width: number, height: number): Pix
   return layout.slots.map((slot) => normToPixelBox(slot, width, height));
 }
 
-function pixelBoxToNorm(box: PixelBox, width: number, height: number): NormRect {
-  return {
-    dx: (box.x - width / 2) / height,
-    dy: (box.y - height / 2) / height,
-    w: box.w / height,
-    h: box.h / height,
-  };
-}
-
 function frameKey(view: CalibrationView | null): string | null {
   if (!view?.frame) return null;
   return `${view.frame.width}x${view.frame.height}|${view.frame.source}`;
 }
 
-export function createCalibrationView(): CalibrationController {
+export function createCalibrationView(callbacks: CalibrationCallbacks): CalibrationController {
   let view: CalibrationView | null = null;
+  let currentMode: ModeView | null = null;
   let boxes: PixelBox[] = [];
   let selected = 0;
   let ocrResult: CalibrationOcrResult | null = null;
@@ -69,84 +67,74 @@ export function createCalibrationView(): CalibrationController {
   let lastImageUrl = "";
 
   const element = document.createElement("div");
-  element.className = "view";
-  element.id = "view-calibration";
+  element.className = "drawer-body cal-layout";
   element.innerHTML = `
-    <section class="hx-panel">
-      <div class="sec-head">
-        <span class="sec-title">三卡红框校准</span>
-        <span id="cal-source" class="sec-meta"></span>
-      </div>
-      <div class="cal-toolbar">
-        <button class="pill-btn" data-cal-preset="1080p">1080p 样本</button>
-        <button class="pill-btn" data-cal-preset="3440x1440">21:9 样本</button>
-        <button class="pill-btn ghost" id="cal-refresh-frame">刷新最近帧</button>
-      </div>
-      <details class="debug-fold compact">
-        <summary><span>自定义校准截图路径</span></summary>
-        <div class="cal-custom-row">
-          <input id="cal-custom-path" type="text" placeholder="输入本地 PNG/JPG 路径" spellcheck="false" />
-          <button class="btn small" id="cal-load-custom">载入</button>
+    <div class="cal-left">
+      <div class="cal-top-bar">
+        <div class="cal-pills">
+          <button type="button" class="pill-blade" data-cal-preset="1080p">载入 1080p 示例</button>
+          <button type="button" class="pill-blade" data-cal-preset="3440x1440">载入 21:9 示例</button>
+          <button type="button" class="pill-blade ghost" id="cal-refresh-frame">刷新刚截的图</button>
         </div>
-      </details>
-      <div id="cal-empty" class="hero-empty compact">
-        <strong>暂无预览画面</strong>
-        <p>先按热键截取一帧游戏画面，或点击上方样本测试校准</p>
+        <span id="cal-res-tag" class="mono-dim"></span>
+      </div>
+      <div id="cal-empty" class="cal-empty">
+        <strong>还没有可对齐的画面</strong>
+        <p>先在游戏里按一次识卡，或点上方示例图试试红框对齐</p>
       </div>
       <div id="cal-stage-wrap" class="cal-stage-wrap hidden">
         <div id="cal-stage" class="cal-stage">
-          <img id="cal-image" alt="校准预览图" draggable="false" />
+          <img id="cal-image" alt="游戏选卡预览图" draggable="false" />
           <div id="cal-overlay" class="cal-overlay"></div>
         </div>
-        <div class="cal-actions">
-          <button id="cal-test" class="btn small">试跑 OCR</button>
-          <button id="cal-save" class="btn-hex-primary compact">保存当前分辨率布局</button>
-          <button id="cal-reset" class="btn small ghost">重置</button>
+      </div>
+    </div>
+    <div class="cal-right">
+      <div class="cal-card">
+        <div class="cal-card-title">拖动 3 个框套住海克斯名字</div>
+        <p class="cal-tip">如果换了电脑或分辨率认不准，把框拖到三张卡标题上，点「记住这个位置」即可，每台电脑只需调一次。</p>
+        <div class="cal-btn-stack">
+          <button type="button" id="cal-save" class="blade-primary">记住这个位置</button>
+          <div class="cal-btn-row">
+            <button type="button" id="cal-test" class="pill-blade">测一下能不能认准</button>
+            <button type="button" id="cal-reset" class="pill-blade ghost">还原默认</button>
+          </div>
         </div>
-        <div id="cal-message" class="inline-note hidden"></div>
-        <div id="cal-ocr-result" class="cal-ocr-result"></div>
-        <details class="debug-fold compact">
-          <summary><span>归一化坐标读数（中心锚点 × 高度基准）</span></summary>
-          <div id="cal-readout" class="cal-readout"></div>
-          <div id="cal-layout-meta" class="ocr-meta muted"></div>
+        <div id="cal-message" class="inline-msg hidden"></div>
+        <div id="cal-ocr-result" class="cal-result-list"></div>
+      </div>
+
+      <div class="cal-card compact">
+        <div class="cal-card-title">识卡模式切换</div>
+        <div class="mode-row">
+          <button type="button" class="pill-blade" id="cal-mode-live">游戏实机</button>
+          <button type="button" class="pill-blade" data-run-replay="1080p">模拟 1080p</button>
+          <button type="button" class="pill-blade" data-run-replay="3440x1440">模拟 21:9</button>
+        </div>
+        <details class="mini-fold">
+          <summary>载入本地自定义截图</summary>
+          <div class="custom-path-row">
+            <input id="cal-custom-path" type="text" placeholder="粘贴 PNG / JPG 截图完整路径" spellcheck="false" />
+            <button type="button" class="pill-blade" id="cal-load-custom">载入</button>
+          </div>
         </details>
       </div>
-    </section>
+    </div>
   `;
 
-  const sourceEl = requireElement<HTMLSpanElement>("#cal-source", element);
+  const resTagEl = requireElement<HTMLSpanElement>("#cal-res-tag", element);
   const emptyEl = requireElement<HTMLDivElement>("#cal-empty", element);
   const stageWrap = requireElement<HTMLDivElement>("#cal-stage-wrap", element);
   const stage = requireElement<HTMLDivElement>("#cal-stage", element);
   const imageEl = requireElement<HTMLImageElement>("#cal-image", element);
   const overlay = requireElement<HTMLDivElement>("#cal-overlay", element);
-  const readoutEl = requireElement<HTMLDivElement>("#cal-readout", element);
-  const layoutMetaEl = requireElement<HTMLDivElement>("#cal-layout-meta", element);
   const messageEl = requireElement<HTMLDivElement>("#cal-message", element);
   const ocrResultEl = requireElement<HTMLDivElement>("#cal-ocr-result", element);
   const testButton = requireElement<HTMLButtonElement>("#cal-test", element);
   const saveButton = requireElement<HTMLButtonElement>("#cal-save", element);
   const resetButton = requireElement<HTMLButtonElement>("#cal-reset", element);
   const customPathInput = requireElement<HTMLInputElement>("#cal-custom-path", element);
-
-  function renderReadout(): void {
-    if (!view?.frame || boxes.length !== 3) {
-      readoutEl.innerHTML = "";
-      return;
-    }
-    const { width, height } = view.frame;
-    readoutEl.innerHTML = boxes
-      .map((box, index) => {
-        const norm = pixelBoxToNorm(box, width, height);
-        return `
-          <div class="cal-readout-row${index === selected ? " selected" : ""}">
-            <span class="ocr-idx">槽 ${index + 1}</span>
-            <span class="mono">dx=${norm.dx.toFixed(4)} dy=${norm.dy.toFixed(4)} w=${norm.w.toFixed(4)} h=${norm.h.toFixed(4)}</span>
-          </div>
-        `;
-      })
-      .join("");
-  }
+  const liveBtn = requireElement<HTMLButtonElement>("#cal-mode-live", element);
 
   function syncBoxGeometry(): void {
     if (!view?.frame) return;
@@ -164,7 +152,6 @@ export function createCalibrationView(): CalibrationController {
   function renderBoxes(): void {
     if (!view?.frame || boxes.length !== 3) {
       overlay.innerHTML = "";
-      renderReadout();
       return;
     }
     const { width, height } = view.frame;
@@ -176,13 +163,12 @@ export function createCalibrationView(): CalibrationController {
         const boxHeight = (box.h / height) * 100;
         return `
           <div class="cal-box${index === selected ? " selected" : ""}" data-box-index="${index}" style="left:${left}%;top:${top}%;width:${boxWidth}%;height:${boxHeight}%">
-            <span class="cal-box-label">${index + 1}</span>
-            <span class="cal-handle" title="拖动调整宽高"></span>
+            <span class="cal-box-label">卡 ${index + 1}</span>
+            <span class="cal-handle" title="拖动右下角缩放大小"></span>
           </div>
         `;
       })
       .join("");
-    renderReadout();
   }
 
   function renderMessage(): void {
@@ -200,43 +186,35 @@ export function createCalibrationView(): CalibrationController {
       ocrResultEl.innerHTML = "";
       return;
     }
+    const okCount = ocrResult.slots.filter((slot) => Boolean(slot.matched_name)).length;
     const rows = ocrResult.slots
       .map((slot) => {
-        const match = slot.matched_name
-          ? `<strong>${esc(slot.matched_name)}</strong> <span class="muted">(${(
-              slot.match_score ?? 0
-            ).toFixed(2)})</span>`
-          : `<span class="warn-text">未匹配</span>`;
+        const right = slot.matched_name
+          ? `<span class="ok-txt">${esc(slot.matched_name)}</span>`
+          : `<span class="warn-txt">没认出来</span>`;
         return `
-          <div class="ocr-line">
-            <span class="ocr-idx">槽 ${slot.slot + 1}</span>
-            <span class="ocr-txt">${slot.raw_text ? esc(slot.raw_text) : "（空）"}</span>
-            <span class="muted">${(slot.ocr_confidence * 100).toFixed(0)}%</span>
-            <span class="ocr-res">${match}</span>
+          <div class="cal-res-row">
+            <span class="cal-res-idx">卡 ${slot.slot + 1}</span>
+            <span class="cal-res-raw">${slot.raw_text ? esc(slot.raw_text) : "（空白）"}</span>
+            ${right}
           </div>
         `;
       })
       .join("");
     ocrResultEl.innerHTML = `
-      <div class="cal-ocr-head">
-        <span>试跑结果</span>
-        <span class="muted">${ocrResult.elapsed_ms} ms</span>
+      <div class="cal-res-head">
+        <span>测试结果（${okCount}/3 认准）</span>
+        <span class="mono-dim">${ocrResult.elapsed_ms} ms</span>
       </div>
-      <div class="ocr-debug-list">${rows}</div>
+      ${rows}
     `;
   }
 
   function render(): void {
     const frame = view?.frame ?? null;
-    if (view) {
-      layoutMetaEl.textContent = view.layout_path
-        ? `${view.layout_exists ? "已加载" : "默认比例"}：${view.layout_path}`
-        : "";
-    } else {
-      layoutMetaEl.textContent = "";
-    }
+    liveBtn.classList.toggle("active", !currentMode || currentMode.mode === "live");
     if (frame) {
-      sourceEl.textContent = `${frame.width}×${frame.height}`;
+      resTagEl.textContent = `${frame.width} × ${frame.height}`;
       emptyEl.classList.add("hidden");
       stageWrap.classList.remove("hidden");
       if (lastImageUrl !== frame.image_data_url) {
@@ -245,17 +223,16 @@ export function createCalibrationView(): CalibrationController {
       }
       renderBoxes();
     } else {
-      sourceEl.textContent = "";
+      resTagEl.textContent = "";
       emptyEl.classList.remove("hidden");
       stageWrap.classList.add("hidden");
       overlay.innerHTML = "";
-      readoutEl.innerHTML = "";
     }
     const disabled = busy || !frame;
     testButton.disabled = disabled;
     saveButton.disabled = disabled;
     resetButton.disabled = disabled;
-    testButton.textContent = busy ? "识别中…" : "试跑 OCR";
+    testButton.textContent = busy ? "识别中…" : "测一下能不能认准";
     renderMessage();
     renderOcrResult();
   }
@@ -289,7 +266,7 @@ export function createCalibrationView(): CalibrationController {
       const next = await api.getCalibrationView();
       applyView(next, !force);
       if (force) {
-        message = { text: "已刷新最近帧", kind: "info" };
+        message = { text: "已刷新刚刚截取的画面", kind: "info" };
       }
     } catch (error) {
       message = { text: messageOf(error), kind: "error" };
@@ -306,7 +283,7 @@ export function createCalibrationView(): CalibrationController {
     try {
       const next = await api.loadCalibrationFrame({ preset });
       applyView(next, false);
-      message = { text: `已载入 ${preset} 校准图`, kind: "info" };
+      message = { text: `已载入 ${preset} 示例画面`, kind: "info" };
     } catch (error) {
       message = { text: messageOf(error), kind: "error" };
     } finally {
@@ -319,7 +296,7 @@ export function createCalibrationView(): CalibrationController {
     if (busy) return;
     const path = customPathInput.value.trim();
     if (!path) {
-      message = { text: "请输入图片路径", kind: "error" };
+      message = { text: "请先粘贴截图文件路径", kind: "error" };
       render();
       return;
     }
@@ -345,7 +322,11 @@ export function createCalibrationView(): CalibrationController {
     try {
       const result = await api.testCalibrationOcr(boxes);
       ocrResult = result;
-      message = { text: `OCR 试跑完成（${result.elapsed_ms} ms）`, kind: "success" };
+      const okCount = result.slots.filter((slot) => Boolean(slot.matched_name)).length;
+      message = {
+        text: okCount === 3 ? "三张卡全部认准了，可以保存" : `认出了 ${okCount}/3 张，建议微调框的位置`,
+        kind: okCount === 3 ? "success" : "info",
+      };
     } catch (error) {
       message = { text: messageOf(error), kind: "error" };
     } finally {
@@ -365,7 +346,7 @@ export function createCalibrationView(): CalibrationController {
       view.layout_path = result.path;
       view.layout_exists = true;
       message = {
-        text: `已保存 layout_${result.width}x${result.height}.json`,
+        text: `已记住 ${result.width}×${result.height} 分辨率的对齐位置`,
         kind: "success",
       };
     } catch (error) {
@@ -381,7 +362,7 @@ export function createCalibrationView(): CalibrationController {
     boxes = layoutToBoxes(view.default_layout, view.frame.width, view.frame.height);
     selected = 0;
     ocrResult = null;
-    message = { text: "已恢复默认比例（需点击保存生效）", kind: "info" };
+    message = { text: "已还原默认框位，点「记住这个位置」保存", kind: "info" };
     render();
   }
 
@@ -392,38 +373,31 @@ export function createCalibrationView(): CalibrationController {
     const dy = (event.clientY - drag.startY) * drag.scaleY;
     const origin = drag.origin;
     const minSize = Math.max(10, height * 0.015);
-    let nextBox: PixelBox;
     if (drag.mode === "move") {
-      nextBox = {
+      boxes[drag.index] = {
         x: clamp(origin.x + dx, 0, width - origin.w),
         y: clamp(origin.y + dy, 0, height - origin.h),
         w: origin.w,
         h: origin.h,
       };
     } else {
-      nextBox = {
+      boxes[drag.index] = {
         x: origin.x,
         y: origin.y,
         w: clamp(origin.w + dx, minSize, width - origin.x),
         h: clamp(origin.h + dy, minSize, height - origin.y),
       };
     }
-    boxes[drag.index] = nextBox;
     syncBoxGeometry();
-    renderReadout();
   }
 
-  function stopDrag(): void {
+  function onPointerEnd(): void {
+    if (!drag) return;
     drag = null;
     window.removeEventListener("pointermove", onPointerMove);
     window.removeEventListener("pointerup", onPointerEnd);
     window.removeEventListener("pointercancel", onPointerEnd);
     renderBoxes();
-  }
-
-  function onPointerEnd(): void {
-    if (!drag) return;
-    stopDrag();
   }
 
   stage.addEventListener("pointerdown", (event) => {
@@ -478,6 +452,20 @@ export function createCalibrationView(): CalibrationController {
     }
     if (target.closest("#cal-reset")) {
       resetDefault();
+      return;
+    }
+    if (target.closest("#cal-mode-live")) {
+      void callbacks.onSwitchLive().then(() => {
+        if (currentMode) currentMode = { ...currentMode, mode: "live" };
+        message = { text: "已切回游戏实机识卡模式", kind: "info" };
+        render();
+      });
+      return;
+    }
+    const runReplay = target.closest<HTMLButtonElement>("[data-run-replay]");
+    if (runReplay) {
+      const preset = runReplay.dataset.runReplay;
+      if (preset) void callbacks.onModeReplay(preset);
     }
   });
 
@@ -485,7 +473,8 @@ export function createCalibrationView(): CalibrationController {
 
   return {
     element,
-    onShow() {
+    onShow(mode: ModeView) {
+      currentMode = { ...mode };
       if (!busy) {
         void refresh(false);
       }

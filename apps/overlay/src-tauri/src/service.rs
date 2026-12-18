@@ -17,11 +17,11 @@ use hexhelper_lol_api::{
 };
 use image::RgbaImage;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
 
 use crate::analysis::{
-    plan_smart_layer, AnalysisErrorPayload, AppNoticePayload, FastHeroView, FastLayerPayload,
-    OcrSlotView, OverlayStatePayload, SmartLayerPayload, SmartPlan,
+    plan_smart_layer, AnalysisErrorPayload, AppNoticePayload, FastHeroView, FastItemView,
+    FastLayerPayload, OcrSlotView, OverlayStatePayload, SmartLayerPayload, SmartPlan,
 };
 use crate::portable::{load_config, pick_config_read_path};
 use crate::state::{fixtures_available, AppMode, AppModeKind, AppState, CachedFrame};
@@ -144,14 +144,77 @@ fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .ok_or_else(|| "未找到主悬浮窗（label=main）".to_string())
 }
 
-fn emit_overlay_state(app: &AppHandle, click_through: bool, visible: bool) {
+fn emit_overlay_state(app: &AppHandle, click_through: bool, visible: bool, hud_mode: String) {
     let _ = app.emit(
         "overlay-state",
         OverlayStatePayload {
             click_through,
             visible,
+            hud_mode,
         },
     );
+}
+
+pub fn apply_window_hud_geometry(window: &WebviewWindow, mode: &str) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .or_else(|| {
+            window
+                .available_monitors()
+                .ok()
+                .and_then(|mut monitors| monitors.drain(..).next())
+        });
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let logical_w = monitor.size().width as f64 / scale;
+    let logical_h = monitor.size().height as f64 / scale;
+    let (width, height, top_y) = match mode {
+        "dock" => (
+            286.0_f64.min((logical_w - 24.0).max(220.0)),
+            46.0,
+            6.0,
+        ),
+        "drawer" => {
+            let w = 940.0_f64.min((logical_w - 28.0).max(680.0));
+            let h = 668.0_f64.min((logical_h - 44.0).max(460.0));
+            let y = ((logical_h - h) * 0.30).clamp(18.0, 120.0);
+            (w, h, y)
+        }
+        _ => {
+            let w = 940.0_f64.min((logical_w - 28.0).max(680.0));
+            let h = 326.0_f64.min((logical_h - 44.0).max(260.0));
+            let y = (logical_h * 0.13).clamp(44.0, 168.0);
+            (w, h, y)
+        }
+    };
+    let _ = window.set_size(LogicalSize::new(width, height));
+    let phys_w = width * scale;
+    let x = monitor.position().x as f64 + (monitor.size().width as f64 - phys_w).max(0.0) / 2.0;
+    let y = monitor.position().y as f64 + top_y * scale;
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+}
+
+pub fn set_hud_mode(app: &AppHandle, mode: &str) -> Result<String, String> {
+    let normalized = match mode.trim() {
+        "dock" => "dock",
+        "drawer" => "drawer",
+        "hud" => "hud",
+        other => return Err(format!("未知窗口形态: {other}")),
+    };
+    let window = main_window(app)?;
+    let _ = window.show();
+    let _ = window.set_always_on_top(true);
+    apply_window_hud_geometry(&window, normalized);
+    let state = app.state::<AppState>();
+    *state.hud_mode.lock().unwrap() = normalized.to_string();
+    let click_through = state.click_through.load(Ordering::SeqCst);
+    emit_overlay_state(app, click_through, true, normalized.to_string());
+    Ok(normalized.to_string())
 }
 
 pub fn set_click_through(app: &AppHandle, enabled: bool) -> Result<bool, String> {
@@ -162,7 +225,8 @@ pub fn set_click_through(app: &AppHandle, enabled: bool) -> Result<bool, String>
     let state = app.state::<AppState>();
     state.click_through.store(enabled, Ordering::SeqCst);
     let visible = window.is_visible().unwrap_or(true);
-    emit_overlay_state(app, enabled, visible);
+    let hud_mode = state.hud_mode.lock().unwrap().clone();
+    emit_overlay_state(app, enabled, visible, hud_mode);
     Ok(enabled)
 }
 
@@ -172,25 +236,13 @@ pub fn toggle_click_through(app: &AppHandle) -> Result<bool, String> {
     set_click_through(app, next)
 }
 
+/// F10 或点击收起图标：在「顶部光刃胶囊 (dock)」与「横向三列战卡 (hud)」之间切换。
 pub fn toggle_visibility(app: &AppHandle) -> Result<bool, String> {
-    let window = main_window(app)?;
-    let visible = window
-        .is_visible()
-        .map_err(|error| format!("读取窗口可见状态失败: {error}"))?;
-    if visible {
-        window
-            .hide()
-            .map_err(|error| format!("隐藏悬浮窗失败: {error}"))?;
-    } else {
-        window
-            .show()
-            .map_err(|error| format!("显示悬浮窗失败: {error}"))?;
-        let _ = window.set_always_on_top(true);
-    }
-    let next = !visible;
     let state = app.state::<AppState>();
-    emit_overlay_state(app, state.click_through.load(Ordering::SeqCst), next);
-    Ok(next)
+    let current = state.hud_mode.lock().unwrap().clone();
+    let next = if current == "dock" { "hud" } else { "dock" };
+    set_hud_mode(app, next)?;
+    Ok(next != "dock")
 }
 
 pub fn current_calibration_frame(state: &AppState) -> Option<Arc<CachedFrame>> {
@@ -219,6 +271,9 @@ pub async fn ensure_ocr_engine(state: &AppState) -> Result<Arc<OnnxOcrEngine>, S
 
 pub fn start_analysis(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>().inner().clone();
+    if state.hud_mode.lock().unwrap().as_str() == "dock" {
+        let _ = set_hud_mode(app, "hud");
+    }
     let bundle = state.current_bundle().ok_or_else(|| {
         state
             .bundle_error
@@ -545,12 +600,32 @@ fn prepare_fast(
         })
         .unwrap_or_default();
     let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
+    let core_build_items = raw_core_builds
+        .first()
+        .map(|items| {
+            items
+                .iter()
+                .take(3)
+                .map(|raw_id| FastItemView {
+                    id: raw_id.clone(),
+                    name: bundle
+                        .items
+                        .get(raw_id)
+                        .cloned()
+                        .unwrap_or_else(|| raw_id.clone()),
+                    icon_path: bundle.item_icons.get(raw_id).cloned().unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let hero = FastHeroView {
         id: resolved_hero.id.clone(),
         name: resolved_hero.name.clone(),
         title: resolved_hero.title.clone(),
         win_rate,
+        icon_path: format!("v1/champion-icons/{}.png", resolved_hero.id),
         core_builds,
+        core_build_items,
     };
     let enemies = context
         .enemies

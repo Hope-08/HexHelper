@@ -1,29 +1,59 @@
 import { api } from "./api";
 import {
+  compactDesc,
   computeTier,
   esc,
+  fallbackAugmentSvg,
   formatCompactGames,
   pct,
-  protocolLabel,
   rarityLabel,
-  requireElement,
   tagMeta,
 } from "./dom";
 import type {
+  AdviceResponse,
   AnalysisErrorPayload,
+  CandidateScore,
+  FastHeroView,
   FastLayerPayload,
   HotkeyConfig,
   ModeRequest,
   ModeView,
+  OcrSlotView,
   SmartLayerPayload,
 } from "./types";
 
+export interface HeaderSnapshot {
+  hero: FastHeroView | null;
+  heroIconUrl: string | null;
+  itemIcons: Array<{ name: string; url: string | null }>;
+  enemies: string[];
+  picked: string[];
+  analyzing: boolean;
+  mode: ModeView;
+}
+
+export interface RecognizeCallbacks {
+  onHeaderChange(snapshot: HeaderSnapshot): void;
+  onOpenCalibration(): void;
+  onOpenSettings(): void;
+}
+
 export interface RecognizeController {
   element: HTMLElement;
+  triggerAnalysis(): Promise<void>;
+  switchMode(target: "live" | "replay"): Promise<void>;
+  quickReplay(preset: string): Promise<void>;
+  clearPicked(): Promise<void>;
   onFast(payload: FastLayerPayload): void;
   onSmart(payload: SmartLayerPayload): void;
   onError(payload: AnalysisErrorPayload): void;
   setHotkeys(hotkeys: HotkeyConfig): void;
+}
+
+interface SlotCardModel {
+  slotIndex: number;
+  ocrSlot: OcrSlotView | null;
+  candidate: CandidateScore | null;
 }
 
 function messageOf(error: unknown): string {
@@ -31,383 +61,394 @@ function messageOf(error: unknown): string {
   return String(error);
 }
 
+function normalizeMatch(name: string): string {
+  return name.replace(/\s+/g, "").toLowerCase();
+}
+
+function buildOneLineVerdict(advice: AdviceResponse): string {
+  const parts = [advice.counter_note, advice.synergy, advice.build_shift]
+    .map((text) => (text ?? "").trim())
+    .filter(
+      (text) =>
+        text.length > 0 &&
+        text !== "—" &&
+        text !== "-" &&
+        text !== "无" &&
+        !text.startsWith("无明显"),
+    );
+  if (parts.length === 0) {
+    return advice.should_reroll ? "三张收益都一般，建议刷新换一批" : "综合胜率与契合度最高，直接拿";
+  }
+  const primary = parts[0].replace(/[。；;!！]+$/, "");
+  return primary.length > 26 ? `${primary.slice(0, 26)}…` : primary;
+}
+
+/** 严格按游戏三选一左/中/右槽位顺序对齐卡片，避免用户来回脑内映射位置。 */
+function alignSlotsToCandidates(fast: FastLayerPayload): SlotCardModel[] {
+  const byId = new Map<string, CandidateScore>();
+  const byName = new Map<string, CandidateScore>();
+  for (const item of fast.ranked) {
+    byId.set(item.augment_id, item);
+    byName.set(normalizeMatch(item.augment_name), item);
+  }
+
+  const usedIds = new Set<string>();
+  const models: SlotCardModel[] = [];
+
+  if (fast.ocr_slots.length > 0) {
+    for (let i = 0; i < Math.min(3, fast.ocr_slots.length); i += 1) {
+      const slot = fast.ocr_slots[i];
+      let candidate: CandidateScore | null = null;
+      if (slot.matched_id && byId.has(slot.matched_id)) {
+        candidate = byId.get(slot.matched_id) ?? null;
+      } else if (slot.matched_name) {
+        candidate = byName.get(normalizeMatch(slot.matched_name)) ?? null;
+      }
+      if (candidate) {
+        usedIds.add(candidate.augment_id);
+      }
+      models.push({ slotIndex: slot.slot, ocrSlot: slot, candidate });
+    }
+  }
+
+  while (models.length < 3) {
+    const nextUnused = fast.ranked.find((item) => !usedIds.has(item.augment_id)) ?? null;
+    if (nextUnused) usedIds.add(nextUnused.augment_id);
+    models.push({ slotIndex: models.length, ocrSlot: null, candidate: nextUnused });
+  }
+
+  return models;
+}
+
 export function createRecognizeView(
   initialMode: ModeView,
   hotkeys: HotkeyConfig,
+  callbacks: RecognizeCallbacks,
 ): RecognizeController {
   let mode: ModeView = { ...initialMode };
   let currentHotkeys: HotkeyConfig = { ...hotkeys };
-  let customImage = initialMode.replay_image;
-  let customMatch = initialMode.replay_match_json;
   let fast: FastLayerPayload | null = null;
   let smart: SmartLayerPayload | null = null;
   let analyzing = false;
   let smartPending = false;
   let errorMessage: string | null = null;
-  let modeMessage: string | null = null;
   let picked: string[] = [];
+  let aiDetailOpen = false;
 
-  const element = document.createElement("div");
-  element.className = "view";
-  element.id = "view-recognize";
-  element.innerHTML = `
-    <section class="command-deck">
-      <div class="deck-main">
-        <div class="mode-switch" id="mode-switch"></div>
-        <button id="btn-analyze" class="btn-hex-primary">
-          <span class="btn-hex-label">识卡分析</span>
-          <kbd id="analyze-kbd"></kbd>
-        </button>
-      </div>
-      <div id="replay-bar"></div>
-      <div id="rec-mode-message" class="inline-note hidden"></div>
-      <div id="rec-error" class="alert error hidden"></div>
-    </section>
-    <div id="fast-panel"></div>
-    <div id="smart-panel"></div>
-    <section class="picked-bar" id="picked-panel"></section>
-  `;
+  const assetCache = new Map<string, string>();
+  let assetRequestSeq = 0;
 
-  const modeSwitch = requireElement<HTMLDivElement>("#mode-switch", element);
-  const replayBar = requireElement<HTMLDivElement>("#replay-bar", element);
-  const analyzeButton = requireElement<HTMLButtonElement>("#btn-analyze", element);
-  const modeMessageEl = requireElement<HTMLDivElement>("#rec-mode-message", element);
-  const errorEl = requireElement<HTMLDivElement>("#rec-error", element);
-  const fastPanel = requireElement<HTMLDivElement>("#fast-panel", element);
-  const smartPanel = requireElement<HTMLDivElement>("#smart-panel", element);
-  const pickedPanel = requireElement<HTMLElement>("#picked-panel", element);
+  const element = document.createElement("section");
+  element.className = "hud-stage";
+  element.id = "hud-stage";
 
-  function renderModeArea(): void {
-    const live = mode.mode === "live";
-    modeSwitch.innerHTML = `
-      <button class="seg-item ${live ? "active" : ""}" data-mode="live">实机</button>
-      <button class="seg-item ${!live ? "active" : ""}" data-mode="replay">回放</button>
-    `;
-    if (live) {
-      replayBar.innerHTML = "";
-      return;
+  function notifyHeader(): void {
+    const hero = fast?.hero ?? null;
+    const heroIconUrl = hero?.icon_path ? (assetCache.get(hero.icon_path) ?? null) : null;
+    const itemIcons = (hero?.core_build_items ?? []).slice(0, 3).map((item) => ({
+      name: item.name,
+      url: item.icon_path ? (assetCache.get(item.icon_path) ?? null) : null,
+    }));
+    callbacks.onHeaderChange({
+      hero,
+      heroIconUrl,
+      itemIcons,
+      enemies: fast?.enemies ?? [],
+      picked: [...picked],
+      analyzing,
+      mode: { ...mode },
+    });
+  }
+
+  async function hydrateAssets(payload: FastLayerPayload): Promise<void> {
+    const needed: string[] = [];
+    if (payload.hero.icon_path && !assetCache.has(payload.hero.icon_path)) {
+      needed.push(payload.hero.icon_path);
     }
-    replayBar.innerHTML = `
-      <div class="replay-strip">
-        <span class="replay-label">快速样本</span>
-        <div class="replay-pills">
-          <button class="pill-btn ${mode.replay_preset === "1080p" ? "active" : ""}" data-replay-preset="1080p">1080p</button>
-          <button class="pill-btn ${mode.replay_preset === "3440x1440" ? "active" : ""}" data-replay-preset="3440x1440">21:9 带鱼屏</button>
+    for (const item of payload.hero.core_build_items) {
+      if (item.icon_path && !assetCache.has(item.icon_path)) {
+        needed.push(item.icon_path);
+      }
+    }
+    for (const cand of payload.ranked) {
+      if (cand.icon_path && !assetCache.has(cand.icon_path)) {
+        needed.push(cand.icon_path);
+      }
+    }
+    if (needed.length === 0) return;
+
+    const seq = ++assetRequestSeq;
+    try {
+      const resolved = await api.resolveGameAssets(needed);
+      let updated = false;
+      for (const [key, dataUrl] of Object.entries(resolved)) {
+        if (dataUrl) {
+          assetCache.set(key, dataUrl);
+          updated = true;
+        }
+      }
+      if (updated && seq === assetRequestSeq) {
+        notifyHeader();
+        render();
+      }
+    } catch {
+      // 图标拉取失败静默降级为源计划六边形矢量徽章，不阻断选卡。
+    }
+  }
+
+  function findHeroCandidateId(): string | null {
+    if (!fast || fast.ranked.length === 0) return null;
+    if (smart?.status === "ok" && smart.advice?.pick) {
+      const target = normalizeMatch(smart.advice.pick);
+      const exact = fast.ranked.find(
+        (item) =>
+          normalizeMatch(item.augment_name) === target ||
+          normalizeMatch(item.augment_name).includes(target) ||
+          target.includes(normalizeMatch(item.augment_name)),
+      );
+      if (exact) return exact.augment_id;
+    }
+    return fast.ranked[0]?.augment_id ?? null;
+  }
+
+  function renderAiStrip(isReroll: boolean): string {
+    if (smartPending) {
+      return `
+        <div class="ai-strip is-pending">
+          <span class="ai-pulse"></span>
+          <span class="ai-text">AI 正在结合阵容与已拿强化分析…</span>
         </div>
-        <details class="replay-custom-details">
-          <summary>自定义路径</summary>
-          <div class="custom-replay-box">
-            <label>截图路径
-              <input id="custom-image-input" type="text" value="${esc(customImage)}" placeholder="例如 F:\\screenshots\\augments.png" spellcheck="false" />
-            </label>
-            <label>对局 JSON
-              <input id="custom-match-input" type="text" value="${esc(customMatch)}" placeholder="fixtures/allgamedata_sample.json" spellcheck="false" />
-            </label>
-            <div class="custom-replay-foot">
-              <span class="muted truncate" title="${esc(mode.replay_image)}">${esc(mode.replay_image)}</span>
-              <button id="btn-apply-custom-replay" class="btn small">应用</button>
-            </div>
+      `;
+    }
+    if (smart?.status === "ok" && smart.advice) {
+      const verdict = buildOneLineVerdict(smart.advice);
+      const fullTitle = [
+        smart.advice.synergy ? `配已有强化：${smart.advice.synergy}` : "",
+        smart.advice.counter_note ? `打对面阵容：${smart.advice.counter_note}` : "",
+        smart.advice.build_shift ? `出装建议：${smart.advice.build_shift}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return `
+        <button type="button" class="ai-strip is-ready${isReroll ? " is-reroll" : ""}" data-toggle-ai-detail title="${esc(fullTitle)}">
+          <span class="ai-bar"></span>
+          <span class="ai-text"><strong>AI 建议：</strong>${esc(verdict)}</span>
+          <span class="ai-more" aria-hidden="true">${aiDetailOpen ? "▴" : "▾"}</span>
+        </button>
+      `;
+    }
+    if (smart && (smart.status === "skipped" || smart.status === "error")) {
+      const hint =
+        smart.status === "skipped"
+          ? "未开启 AI 顾问，当前按大数据胜率排序"
+          : "AI 响应超时，已按大数据胜率推荐";
+      return `
+        <div class="ai-strip is-muted" title="${esc(smart.message)}">
+          <span class="ai-bar muted"></span>
+          <span class="ai-text">${esc(hint)}</span>
+        </div>
+      `;
+    }
+    return "";
+  }
+
+  function renderAiDetailPopover(): string {
+    if (!aiDetailOpen || smart?.status !== "ok" || !smart.advice) return "";
+    const advice = smart.advice;
+    const elapsed = smart.elapsed_ms ? `${(smart.elapsed_ms / 1000).toFixed(1)} 秒` : "";
+    return `
+      <div class="ai-popover" role="region" aria-label="AI 完整建议">
+        <div class="ai-popover-head">
+          <div class="ai-popover-title">
+            <span class="ai-pill">${advice.should_reroll ? "建议刷新" : "推荐直接拿"}</span>
+            <strong>${esc(advice.pick)}</strong>
           </div>
-        </details>
+          <div class="ai-popover-meta">
+            ${elapsed ? `<span>${esc(elapsed)}</span>` : ""}
+            <button type="button" class="icon-close" data-close-ai-detail title="收起详情">×</button>
+          </div>
+        </div>
+        <div class="ai-popover-grid">
+          <div class="ai-point"><span>配已有强化</span><p>${esc(advice.synergy || "无特殊联动，单卡强度直接生效")}</p></div>
+          <div class="ai-point"><span>打对面阵容</span><p>${esc(advice.counter_note || "常规团战表现稳定")}</p></div>
+          <div class="ai-point"><span>出装思路</span><p>${esc(advice.build_shift || "按常规核心三件套即可")}</p></div>
+        </div>
       </div>
     `;
   }
 
-  function renderStatusAndMessages(): void {
-    analyzeButton.disabled = analyzing;
-    analyzeButton.innerHTML = analyzing
-      ? `<span class="spinner sm"></span><span class="btn-hex-label">识别中…</span><kbd>${esc(currentHotkeys.trigger_analyze)}</kbd>`
-      : `<span class="btn-hex-label">识卡分析</span><kbd>${esc(currentHotkeys.trigger_analyze)}</kbd>`;
-
-    if (modeMessage) {
-      modeMessageEl.textContent = modeMessage;
-      modeMessageEl.classList.remove("hidden");
-    } else {
-      modeMessageEl.classList.add("hidden");
-    }
-    if (errorMessage) {
-      errorEl.textContent = errorMessage;
-      errorEl.classList.remove("hidden");
-    } else {
-      errorEl.classList.add("hidden");
-    }
-  }
-
-  function renderFast(): void {
-    if (!fast) {
-      const tip = analyzing
-        ? `<div class="hero-empty analyzing"><span class="spinner"></span><div><strong>正在截取画面并运行本地 OCR</strong><p>约 0.1–0.4 秒先出 Wilson 极速排名，随后异步刷新军师建议</p></div></div>`
-        : mode.mode === "live"
-          ? `<div class="hero-empty">
-               <div class="empty-sigil">◈</div>
-               <strong>等待三选一海克斯</strong>
-               <p>进入无边框海克斯大乱斗后按 <kbd>${esc(currentHotkeys.trigger_analyze)}</kbd>，立即读取阵容并评分</p>
-             </div>`
-          : `<div class="hero-empty">
-               <div class="empty-sigil">◈</div>
-               <strong>离线回放已就绪</strong>
-               <p>点击上方「1080p」或「21:9 带鱼屏」样本，立即体验真实 ONNX OCR 与推荐效果</p>
-             </div>`;
-      fastPanel.innerHTML = tip;
-      return;
+  function renderEmptyState(): string {
+    if (analyzing) {
+      return `
+        <div class="stage-empty is-loading">
+          <div class="scan-loader"></div>
+          <div class="empty-copy">
+            <strong>正在识别三张海克斯卡片…</strong>
+            <p>约 0.2 秒先出大数据推荐，随后补齐 AI 阵容建议</p>
+          </div>
+        </div>
+      `;
     }
 
-    const hero = fast.hero;
-    const enemies = fast.enemies.length
-      ? fast.enemies.map((enemy) => `<span class="enemy-tag">${esc(enemy)}</span>`).join("")
-      : `<span class="muted">敌方未知</span>`;
-    const topBuild = hero.core_builds.length
-      ? `<div class="build-strip"><span class="build-k">三件套</span><span class="build-v">${esc(
-          hero.core_builds[0].join(" › "),
-        )}</span></div>`
+    const errBanner = errorMessage
+      ? `<div class="stage-error"><span>${esc(errorMessage)}</span><button type="button" class="inline-action" data-open-calibration>去框选对齐</button></div>`
       : "";
 
-    const notice = fast.notice ? `<div class="alert warn">${esc(fast.notice)}</div>` : "";
-    const maxWilson = Math.max(
-      0.55,
-      ...fast.ranked.map((item) => Math.max(item.all_wilson, item.top_wilson)),
-    );
-    const minWilson = 0.36;
-
-    const cards = fast.ranked.length
-      ? fast.ranked
-          .map((candidate, index) => {
-            const tier = computeTier(candidate.all_wilson, hero.win_rate, candidate.all_games);
-            const selected = picked.includes(candidate.augment_name);
-            const barRatio =
-              candidate.all_games > 0
-                ? Math.max(
-                    8,
-                    Math.min(
-                      100,
-                      ((candidate.all_wilson - minWilson) / Math.max(0.08, maxWilson - minWilson)) *
-                        100,
-                    ),
-                  )
-                : 0;
-            const tags = candidate.tags
-              .map((tag) => {
-                const meta = tagMeta(tag);
-                return `<span class="tag ${meta.cls}">${esc(meta.label)}</span>`;
-              })
-              .join("");
-            const isTop = index === 0 && candidate.all_games > 0;
-            const desc = candidate.description
-              ? `<p class="aug-desc" title="${esc(candidate.description)}">${esc(candidate.description)}</p>`
-              : "";
-            const topSegment =
-              candidate.top_games > 0
-                ? `<span class="stat-sep"></span><span>高分 <b>${pct(candidate.top_wilson)}</b></span>`
-                : "";
-            return `
-              <article class="aug-card rarity-${esc(candidate.rarity)}${isTop ? " is-best" : ""}${
-                selected ? " is-picked" : ""
-              }">
-                <div class="aug-top">
-                  <span class="tier-badge ${tier.cls}">${esc(tier.label)}</span>
-                  <div class="aug-identity">
-                    <div class="aug-name-row">
-                      <strong class="aug-name">${esc(candidate.augment_name)}</strong>
-                      <span class="rarity-chip rarity-${esc(candidate.rarity)}">${esc(
-                        rarityLabel(candidate.rarity),
-                      )}</span>
-                      ${isTop ? `<span class="best-badge">首选</span>` : ""}
-                    </div>
-                    ${tags ? `<div class="aug-tags">${tags}</div>` : ""}
-                  </div>
-                  <div class="aug-score-col">
-                    <strong class="wilson-num">${
-                      candidate.all_games > 0 ? pct(candidate.all_wilson) : "--"
-                    }</strong>
-                    <button class="pick-btn${selected ? " done" : ""}" data-mark-picked="${esc(
-                      candidate.augment_name,
-                    )}" ${selected ? "disabled" : ""}>${selected ? "已选" : "+ 选"}</button>
-                  </div>
-                </div>
-                <div class="aug-bar-row">
-                  <div class="wr-track">
-                    <div class="wr-fill ${tier.cls}" style="width:${barRatio.toFixed(1)}%"></div>
-                  </div>
-                  <div class="aug-substats">
-                    <span>胜率 <b>${candidate.all_games > 0 ? pct(candidate.all_win_rate) : "--"}</b></span>
-                    <span>${formatCompactGames(candidate.all_games)}</span>
-                    ${topSegment}
-                  </div>
-                </div>
-                ${desc}
-              </article>
-            `;
-          })
-          .join("")
-      : `<div class="hero-empty"><strong>未识别到有效海克斯</strong><p>请到「校准」页对齐三个红框后再试</p></div>`;
-
-    const ocrMatchedCount = fast.ocr_slots.filter((s) => Boolean(s.matched_name)).length;
-    const ocrRows = fast.ocr_slots
-      .map((slot) => {
-        const match = slot.matched_name
-          ? `<strong>${esc(slot.matched_name)}</strong> <span class="muted">(${(
-              slot.match_score ?? 0
-            ).toFixed(2)})</span>`
-          : `<span class="warn-text">未匹配</span>`;
-        return `
-          <div class="ocr-line">
-            <span class="ocr-idx">槽 ${slot.slot + 1}</span>
-            <span class="ocr-txt">${slot.raw_text ? esc(slot.raw_text) : "（空）"}</span>
-            <span class="muted">${(slot.ocr_confidence * 100).toFixed(0)}%</span>
-            <span class="ocr-res">${match}</span>
+    return `
+      ${errBanner}
+      <div class="stage-empty">
+        <div class="empty-left">
+          <div class="empty-emblem" aria-hidden="true">
+            <svg viewBox="0 0 40 40" width="36" height="36">
+              <polygon points="20,3 35,11.5 35,28.5 20,37 5,28.5 5,11.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <polygon points="20,10 29,15 29,25 20,30 11,25 11,15" fill="currentColor" opacity="0.22"/>
+              <circle cx="20" cy="20" r="3" fill="currentColor"/>
+            </svg>
           </div>
+          <div class="empty-copy">
+            <strong>等待海克斯三选一画面</strong>
+            <p>进入无边框海克斯大乱斗，弹出三张卡后按 <kbd>${esc(currentHotkeys.trigger_analyze)}</kbd> 即可横向对照推荐</p>
+          </div>
+        </div>
+        <div class="empty-actions">
+          <button type="button" class="ghost-blade" data-quick-replay="1080p">模拟体验 1080p</button>
+          <button type="button" class="ghost-blade" data-quick-replay="3440x1440">模拟体验 21:9</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCards(): string {
+    if (!fast) return renderEmptyState();
+
+    const errBanner = errorMessage
+      ? `<div class="stage-error"><span>${esc(errorMessage)}</span></div>`
+      : fast.notice
+        ? `<div class="stage-error warn"><span>${esc(fast.notice)}</span><button type="button" class="inline-action" data-open-calibration>框选对齐</button></div>`
+        : "";
+
+    const heroCandId = findHeroCandidateId();
+    const slots = alignSlotsToCandidates(fast);
+    const isReroll = Boolean(smart?.status === "ok" && smart.advice?.should_reroll);
+
+    const cardsHtml = slots
+      .map(({ slotIndex, ocrSlot, candidate }) => {
+        if (!candidate) {
+          return `
+            <article class="aug-slot is-missing">
+              <span class="slot-corner-tag">卡 ${slotIndex + 1}</span>
+              <div class="missing-body">
+                <strong>未认清这张卡</strong>
+                <p>${ocrSlot?.raw_text ? `识别为「${esc(ocrSlot.raw_text)}」` : "请检查红框是否对准卡名"}</p>
+                <button type="button" class="ghost-blade sm" data-open-calibration>框选对齐</button>
+              </div>
+            </article>
+          `;
+        }
+
+        const isHero = candidate.augment_id === heroCandId && candidate.all_games > 0;
+        const isPicked = picked.includes(candidate.augment_name);
+        const tier = computeTier(candidate.all_wilson, fast!.hero.win_rate, candidate.all_games);
+        const iconUrl = candidate.icon_path ? assetCache.get(candidate.icon_path) : undefined;
+        const iconVisual = iconUrl
+          ? `<img class="aug-icon-img" src="${iconUrl}" alt="${esc(candidate.augment_name)}" />`
+          : fallbackAugmentSvg(candidate.rarity);
+
+        const cornerLabel = isHero
+          ? isReroll
+            ? `${tier.label} · 建议刷新`
+            : `${tier.label} · 首推`
+          : tier.label;
+
+        const subLine = isHero
+          ? [
+              candidate.top_games > 0 ? `高分 ${pct(candidate.top_wilson)}` : "",
+              formatCompactGames(candidate.all_games),
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : compactDesc(candidate.description, 16);
+
+        const extraTag =
+          isHero && candidate.tags.length > 0
+            ? `<span class="micro-tag ${tagMeta(candidate.tags[0]).cls}">${esc(
+                tagMeta(candidate.tags[0]).label,
+              )}</span>`
+            : "";
+
+        const fullTooltip = [
+          `${candidate.augment_name}（${rarityLabel(candidate.rarity)}）`,
+          candidate.all_games > 0
+            ? `大盘胜率 ${pct(candidate.all_win_rate)} · 样本 ${formatCompactGames(candidate.all_games)}`
+            : "暂无足够胜率样本",
+          candidate.top_games > 0 ? `高分局胜率 ${pct(candidate.top_win_rate)}` : "",
+          candidate.description || "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        return `
+          <article class="aug-slot rarity-${esc(candidate.rarity)}${isHero ? " is-hero" : ""}${
+            isPicked ? " is-picked" : ""
+          }" title="${esc(fullTooltip)}">
+            ${isHero ? `<div class="hero-top-beam" aria-hidden="true"></div>` : ""}
+            <div class="slot-head">
+              <span class="slot-corner-tag${isHero ? " is-hero-tag" : ""}">${esc(cornerLabel)}</span>
+              ${extraTag}
+            </div>
+            <div class="slot-main">
+              <div class="aug-hex-wrap rarity-${esc(candidate.rarity)}">
+                ${iconVisual}
+              </div>
+              <div class="slot-info">
+                <h3 class="aug-title">${esc(candidate.augment_name)}</h3>
+                <div class="aug-wr">${candidate.all_games > 0 ? pct(candidate.all_wilson) : "--"}</div>
+                <div class="aug-sub">${esc(subLine)}</div>
+              </div>
+            </div>
+            ${
+              isHero
+                ? renderAiStrip(isReroll)
+                : `<div class="slot-foot">
+                     <span class="slot-games">${candidate.all_games > 0 ? formatCompactGames(candidate.all_games) : ""}</span>
+                     <button type="button" class="picked-toggle${isPicked ? " done" : ""}" data-mark-picked="${esc(
+                       candidate.augment_name,
+                     )}" ${isPicked ? "disabled" : ""}>${isPicked ? "已拿" : "选这张"}</button>
+                   </div>`
+            }
+            ${
+              isHero
+                ? `<button type="button" class="hero-pick-btn${isPicked ? " done" : ""}" data-mark-picked="${esc(
+                    candidate.augment_name,
+                  )}" ${isPicked ? "disabled" : ""}>${isPicked ? "已拿" : "+ 记已拿"}</button>`
+                : ""
+            }
+          </article>
         `;
       })
       .join("");
 
-    fastPanel.innerHTML = `
-      <section class="match-banner">
-        <div class="match-hero-line">
-          <div class="hero-id">
-            <strong class="hero-name">${esc(hero.name)}</strong>
-            <span class="hero-wr">${pct(hero.win_rate)}</span>
-          </div>
-          <div class="enemy-strip">${enemies}</div>
-        </div>
-        ${topBuild}
-      </section>
-      ${notice}
-      <section class="aug-list">${cards}</section>
-      <details class="debug-fold">
-        <summary>
-          <span>识别详情 (${ocrMatchedCount}/${fast.ocr_slots.length})</span>
-          <span class="muted">${fast.elapsed_ms} ms · ${fast.image_width}×${fast.image_height}</span>
-        </summary>
-        <div class="ocr-debug-list">
-          ${ocrRows}
-          <div class="ocr-meta muted">${esc(fast.source_label)} · ${esc(fast.layout_source)}</div>
-        </div>
-      </details>
+    return `
+      ${errBanner}
+      <div class="cards-row">${cardsHtml}</div>
+      ${renderAiDetailPopover()}
     `;
   }
 
-  function renderSmart(): void {
-    if (!fast && !smart && !smartPending) {
-      smartPanel.innerHTML = "";
-      return;
-    }
-    if (smartPending) {
-      smartPanel.innerHTML = `
-        <section class="advisor-card pending">
-          <div class="advisor-head">
-            <span class="advisor-title">战术军师</span>
-            <span class="advisor-thinking"><span class="spinner sm"></span>结合阵容推演中…</span>
-          </div>
-        </section>
-      `;
-      return;
-    }
-    if (!smart) {
-      smartPanel.innerHTML = "";
-      return;
-    }
-
-    const metaParts = [
-      smart.protocol ? protocolLabel(smart.protocol) : "",
-      smart.elapsed_ms ? `${(smart.elapsed_ms / 1000).toFixed(1)}s` : "",
-    ].filter(Boolean);
-
-    if (smart.status === "ok" && smart.advice) {
-      const advice = smart.advice;
-      const rerollCls = advice.should_reroll ? "reroll-yes" : "reroll-no";
-      const rerollText = advice.should_reroll ? "建议重随" : "直接拿";
-      smartPanel.innerHTML = `
-        <section class="advisor-card ready">
-          <div class="advisor-head">
-            <div class="advisor-verdict">
-              <span class="advisor-kicker">军师裁决</span>
-              <strong class="advisor-pick">${esc(advice.pick)}</strong>
-            </div>
-            <div class="advisor-badges">
-              <span class="verdict-pill ${rerollCls}">${rerollText}</span>
-              ${
-                advice.confidence
-                  ? `<span class="conf-pill">置信 ${esc(advice.confidence)}</span>`
-                  : ""
-              }
-            </div>
-          </div>
-          <div class="advisor-points">
-            <div class="advisor-row">
-              <span class="advisor-key">联动</span>
-              <p>${esc(advice.synergy || "无明显质变")}</p>
-            </div>
-            <div class="advisor-row">
-              <span class="advisor-key">针对</span>
-              <p>${esc(advice.counter_note || "—")}</p>
-            </div>
-            <div class="advisor-row">
-              <span class="advisor-key">出装</span>
-              <p>${esc(advice.build_shift || "保持常规核心三件套")}</p>
-            </div>
-          </div>
-          <details class="debug-fold compact">
-            <summary>
-              <span>原始 JSON</span>
-              <span class="muted">${esc(metaParts.join(" · "))}</span>
-            </summary>
-            <pre class="raw-pre">${esc(smart.raw_json ?? JSON.stringify(advice, null, 2))}</pre>
-          </details>
-        </section>
-      `;
-      return;
-    }
-
-    const kind = smart.status === "skipped" ? "warn" : "error";
-    smartPanel.innerHTML = `
-      <section class="advisor-card">
-        <div class="advisor-head">
-          <span class="advisor-title">战术军师</span>
-          <span class="muted">${esc(metaParts.join(" · "))}</span>
-        </div>
-        <div class="alert ${kind}">${esc(smart.message)}</div>
-      </section>
-    `;
-  }
-
-  function renderPicked(): void {
-    const chips = picked.length
-      ? picked.map((name) => `<span class="picked-chip">${esc(name)}</span>`).join("")
-      : `<span class="muted">本局暂未标记已选强化</span>`;
-    pickedPanel.innerHTML = `
-      <div class="picked-left">
-        <span class="picked-label">已选 <b>${picked.length}</b></span>
-        <div class="picked-chips">${chips}</div>
-      </div>
-      ${
-        picked.length > 0
-          ? `<button id="btn-clear-picked" class="link-btn">新局清空</button>`
-          : ""
-      }
-    `;
-  }
-
-  function renderAll(): void {
-    renderStatusAndMessages();
-    renderFast();
-    renderSmart();
-    renderPicked();
+  function render(): void {
+    element.innerHTML = renderCards();
   }
 
   async function setModeRequest(request: ModeRequest): Promise<ModeView | null> {
     try {
       const next = await api.setMode(request);
       mode = next;
-      customImage = next.replay_image;
-      customMatch = next.replay_match_json;
-      modeMessage = null;
-      renderModeArea();
-      renderStatusAndMessages();
-      renderFast();
+      errorMessage = null;
+      notifyHeader();
       return next;
     } catch (error) {
-      modeMessage = messageOf(error);
-      renderStatusAndMessages();
+      errorMessage = messageOf(error);
+      render();
       return null;
     }
   }
@@ -417,13 +458,27 @@ export function createRecognizeView(
       await setModeRequest({ mode: "live" });
       return;
     }
-    const preset = mode.replay_preset || "1080p";
-    await setModeRequest({
-      mode: "replay",
-      replay_preset: preset,
-      replay_image: preset === "custom" ? customImage.trim() : undefined,
-      replay_match_json: preset === "custom" ? customMatch.trim() : undefined,
-    });
+    await setModeRequest({ mode: "replay", replay_preset: mode.replay_preset || "1080p" });
+  }
+
+  async function triggerAnalysis(): Promise<void> {
+    if (analyzing) return;
+    analyzing = true;
+    smartPending = true;
+    smart = null;
+    aiDetailOpen = false;
+    errorMessage = null;
+    notifyHeader();
+    render();
+    try {
+      await api.triggerAnalysis();
+    } catch (error) {
+      analyzing = false;
+      smartPending = false;
+      errorMessage = messageOf(error);
+      notifyHeader();
+      render();
+    }
   }
 
   async function quickReplay(preset: string): Promise<void> {
@@ -432,135 +487,96 @@ export function createRecognizeView(
     await triggerAnalysis();
   }
 
-  async function applyCustomReplay(): Promise<void> {
-    const imageInput = element.querySelector<HTMLInputElement>("#custom-image-input");
-    const matchInput = element.querySelector<HTMLInputElement>("#custom-match-input");
-    customImage = imageInput ? imageInput.value : customImage;
-    customMatch = matchInput ? matchInput.value : customMatch;
-    if (!customImage.trim()) {
-      modeMessage = "请填写自定义截图路径";
-      renderStatusAndMessages();
-      return;
-    }
-    const next = await setModeRequest({
-      mode: "replay",
-      replay_preset: "custom",
-      replay_image: customImage.trim(),
-      replay_match_json: customMatch.trim(),
-    });
-    if (next) {
-      modeMessage = "已应用自定义回放路径，点击「识卡分析」开始";
-      renderStatusAndMessages();
-    }
-  }
-
-  async function triggerAnalysis(): Promise<void> {
-    if (analyzing) return;
-    analyzing = true;
-    smartPending = true;
-    smart = null;
-    fast = null;
-    errorMessage = null;
-    modeMessage = null;
-    renderAll();
-    try {
-      await api.triggerAnalysis();
-    } catch (error) {
-      analyzing = false;
-      smartPending = false;
-      errorMessage = messageOf(error);
-      renderAll();
-    }
-  }
-
   async function markPicked(name: string): Promise<void> {
     try {
       picked = await api.markPicked(name);
-      renderFast();
-      renderPicked();
+      notifyHeader();
+      render();
     } catch (error) {
       errorMessage = messageOf(error);
-      renderStatusAndMessages();
+      render();
     }
   }
 
   async function clearPicked(): Promise<void> {
     try {
       picked = await api.clearPicked();
-      renderFast();
-      renderPicked();
-      modeMessage = "已清空本局已选海克斯";
-      renderStatusAndMessages();
+      notifyHeader();
+      render();
     } catch (error) {
       errorMessage = messageOf(error);
-      renderStatusAndMessages();
+      render();
     }
   }
 
   element.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
-    const modeButton = target.closest<HTMLButtonElement>("[data-mode]");
-    if (modeButton) {
-      void switchMode(modeButton.dataset.mode === "replay" ? "replay" : "live");
-      return;
-    }
-    const presetButton = target.closest<HTMLButtonElement>("[data-replay-preset]");
-    if (presetButton) {
-      const preset = presetButton.dataset.replayPreset;
+    const replayBtn = target.closest<HTMLButtonElement>("[data-quick-replay]");
+    if (replayBtn) {
+      const preset = replayBtn.dataset.quickReplay;
       if (preset) void quickReplay(preset);
       return;
     }
-    if (target.closest("#btn-apply-custom-replay")) {
-      void applyCustomReplay();
+    if (target.closest("[data-open-calibration]")) {
+      callbacks.onOpenCalibration();
       return;
     }
-    if (target.closest("#btn-analyze")) {
-      void triggerAnalysis();
+    if (target.closest("[data-open-settings]")) {
+      callbacks.onOpenSettings();
       return;
     }
-    const markButton = target.closest<HTMLButtonElement>("[data-mark-picked]");
-    if (markButton) {
-      const name = markButton.dataset.markPicked;
+    if (target.closest("[data-toggle-ai-detail]")) {
+      aiDetailOpen = !aiDetailOpen;
+      render();
+      return;
+    }
+    if (target.closest("[data-close-ai-detail]")) {
+      aiDetailOpen = false;
+      render();
+      return;
+    }
+    const pickBtn = target.closest<HTMLButtonElement>("[data-mark-picked]");
+    if (pickBtn) {
+      const name = pickBtn.dataset.markPicked;
       if (name) void markPicked(name);
-      return;
-    }
-    if (target.closest("#btn-clear-picked")) {
-      void clearPicked();
     }
   });
 
-  renderModeArea();
-  renderAll();
+  notifyHeader();
+  render();
 
   return {
     element,
+    triggerAnalysis,
+    switchMode,
+    quickReplay,
+    clearPicked,
     onFast(payload: FastLayerPayload) {
       fast = payload;
       analyzing = false;
       errorMessage = null;
       picked = payload.picked;
       smartPending = true;
-      renderStatusAndMessages();
-      renderFast();
-      renderPicked();
-      renderSmart();
+      aiDetailOpen = false;
+      notifyHeader();
+      render();
+      void hydrateAssets(payload);
     },
     onSmart(payload: SmartLayerPayload) {
       smart = payload;
       smartPending = false;
-      renderSmart();
+      render();
     },
     onError(payload: AnalysisErrorPayload) {
       analyzing = false;
       smartPending = false;
       errorMessage = payload.message;
-      renderStatusAndMessages();
-      renderFast();
-      renderSmart();
+      notifyHeader();
+      render();
     },
     setHotkeys(next: HotkeyConfig) {
       currentHotkeys = { ...next };
-      renderStatusAndMessages();
+      if (!fast) render();
     },
   };
 }

@@ -1,3 +1,20 @@
+import type { ProjectTheme } from "./types";
+
+const THEME_STORAGE_KEY = "hexhelper.project.theme";
+
+export function loadSavedTheme(): ProjectTheme {
+  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+  if (saved === "ember" || saved === "frost" || saved === "eclipse") {
+    return saved;
+  }
+  return "eclipse";
+}
+
+export function applyTheme(theme: ProjectTheme): void {
+  document.documentElement.dataset.theme = theme;
+  window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+}
+
 export function esc(value: unknown): string {
   return String(value ?? "").replace(/[&<>"']/g, (char) => {
     switch (char) {
@@ -35,25 +52,25 @@ export function formatNumber(value: number): string {
 }
 
 export function formatCompactGames(games: number): string {
-  if (!Number.isFinite(games) || games <= 0) return "0 场";
-  if (games >= 10000) return `${(games / 10000).toFixed(1)}万场`;
-  return `${games.toLocaleString("zh-CN")} 场`;
+  if (!Number.isFinite(games) || games <= 0) return "暂无样本";
+  if (games >= 10000) return `${(games / 10000).toFixed(1)}万局`;
+  return `${games.toLocaleString("zh-CN")} 局`;
 }
 
 export function protocolLabel(protocol: string): string {
   switch (protocol) {
     case "openai_chat":
-      return "OpenAI Chat";
+      return "OpenAI 兼容";
     case "openai_responses":
-      return "OpenAI Responses";
+      return "OpenAI 新版接口";
     case "anthropic":
-      return "Anthropic";
+      return "Claude (Anthropic)";
     case "gemini":
       return "Gemini";
     case "ollama":
       return "Ollama";
     default:
-      return protocol || "未知协议";
+      return protocol || "未知接口";
   }
 }
 
@@ -66,7 +83,7 @@ export function rarityLabel(rarity: string): string {
     case "silver":
       return "白银";
     default:
-      return rarity || "海克斯";
+      return "强化";
   }
 }
 
@@ -90,14 +107,40 @@ export function computeTier(
 export function tagMeta(tag: string): { label: string; cls: string } {
   switch (tag) {
     case "high_elo_gem":
-      return { label: "高分黑科技", cls: "tag-gem" };
+      return { label: "高手爱选", cls: "tag-gem" };
     case "low_sample":
-      return { label: "低样本", cls: "tag-low" };
+      return { label: "场次较少", cls: "tag-low" };
     case "trap_warning":
-      return { label: "慎选雷区", cls: "tag-trap" };
+      return { label: "胜率偏低", cls: "tag-trap" };
     default:
       return { label: tag, cls: "tag-neutral" };
   }
+}
+
+/** 提炼海克斯简短效果摘要，保证次卡清爽一行/两行展示，完整数值靠 tooltip 呈现。 */
+export function compactDesc(raw: string, maxLen = 22): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "海克斯强化效果";
+  const firstClause = cleaned.split(/[。！？；]/)[0]?.trim() || cleaned;
+  if (firstClause.length <= maxLen) return firstClause;
+  return `${firstClause.slice(0, maxLen)}…`;
+}
+
+/** 当图标尚未缓存或网络离线时渲染精致源计划六边形矢量徽章。 */
+export function fallbackAugmentSvg(rarity: string): string {
+  const tone =
+    rarity === "prismatic"
+      ? "#d8b4fe"
+      : rarity === "gold"
+        ? "#e7c17a"
+        : "#9aa4bc";
+  return `
+    <svg class="aug-svg-fallback" viewBox="0 0 48 48" aria-hidden="true">
+      <polygon points="24,4 41,14 41,34 24,44 7,34 7,14" fill="rgba(255,255,255,0.03)" stroke="${tone}" stroke-width="1.8"/>
+      <polygon points="24,11 35,17.5 35,30.5 24,37 13,30.5 13,17.5" fill="none" stroke="${tone}" stroke-opacity="0.55" stroke-width="1.2"/>
+      <polygon points="24,17 30,24 24,31 18,24" fill="${tone}" fill-opacity="0.82"/>
+    </svg>
+  `;
 }
 
 export function requireElement<T extends HTMLElement>(
@@ -126,5 +169,5 @@ export function showToast(message: string, kind: "info" | "error" = "info"): voi
   window.clearTimeout((toast as HTMLDivElement & { _timer?: number })._timer);
   (current as HTMLDivElement & { _timer?: number })._timer = window.setTimeout(() => {
     current.classList.remove("visible");
-  }, 3400);
+  }, 3200);
 }

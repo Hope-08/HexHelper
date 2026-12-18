@@ -43,7 +43,7 @@ HexHelper/
 │   └── capture/                # Windows DPI感知 + DXGI 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
 ├── apps/
 │   ├── cli/                    # 开发机测试与数据同步 CLI（无需开 LOL 即可全链路验证）
-│   └── overlay/                # Tauri v2 海克斯战术 HUD 悬浮窗 + 全局热键 + 5秒红框校准 + 5协议设置
+│   └── overlay/                # Tauri v2 源计划横向战术 HUD 悬浮窗（顶部光刃收起/三色主题）+ 5秒红框校准 + 5协议设置
 ├── scripts/
 │   ├── generate-icons.mjs      # 生成 Tauri 应用图标资源
 │   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（排除 config.local.json）
@@ -64,7 +64,7 @@ HexHelper/
    - `augments.json`（海克斯 ID、名称、稀有度）
 2. **海克斯中文原文、数值与装备字典源**：
    - 从 CommunityDragon 拉取 `zh_cn/v1/cherry-augments.json`、`game/zh_cn/data/menu/en_us/lol.stringtable.json`、`game/maps/modespecificdata/kiwi.bin.json`（及 `cdragon/arena/zh_cn.json` 回退），按官方 `augment_id` 对齐中文效果原文并解析 `DataValues` / 常量计算公式替换 `@Key@` 动态数值，清洗 HTML 与占位符标签；
-   - 拉取 `zh_cn/v1/items.json` 保存 `items`（装备 ID → 中文名）映射，供 Prompt 渲染可读中文三件套；
+   - 拉取 `zh_cn/v1/items.json` 保存 `items`（装备 ID → 中文名）与 `item_icons`（装备 ID → CDragon 图标相对路径），并为 `augments` 记录 `icon_path`（优先 `augmentLargeIconPath`），供悬浮窗按需缓存在本地 `data/cache/assets/`；
    - 合并后原子写入本地缓存 `data/cache/knowledge_bundle.json`。
 3. **容错**：网络拉取失败时保留旧缓存不覆盖，且打印清晰错误上下文。
 
@@ -184,7 +184,7 @@ HexHelper/
 ### M3：Tauri v2 绿色便携悬浮窗 + 5 秒红框校准
 - **范围**：`apps/overlay`、`scripts/`（及 `crates/core` 热键/建议请求复用、`crates/capture` OCR 下载抽取）
 - **验收标准**：
-  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键（默认 `F8` 识卡 / `F9` 穿透 / `F10` 显隐）；遵循“极速层先出 + 异步刷新聪明层”，采用海克斯科技战术 HUD（稀有度光柱、Tier 阶梯徽章、胜率能量条、一体式军师裁决卡、一键标记已选海克斯）。
+  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键（默认 `F8` 识卡 / `F9` 穿透 / `F10` 收起或展开为屏幕顶部光刃胶囊）；采用源计划横向三列战术 HUD（默认源计划·暗蚀，支持暗蚀/炙焰/寒锋三色一键切换），严格按左/中/右槽位对齐游戏三张卡、单主角发光高亮内嵌 AI 建议条，并按需缓存英雄头像、海克斯徽章与核心三件套真实图标。
   2. 内置离线回放演练与红框校准模式，可拖动/缩放 3 个红框、即时试跑 OCR 并保存到 `data/layout_{W}x{H}.json`。
   3. 支持界面切换 5 种模型协议与填入 `base_url / api_key / model / max_tokens / reasoning_effort`，提供连通测试、一键同步数据与下载 OCR 模型；配置按 `config.local.json > config.json > config.example.json` 读取且绝不修改 `config.example.json`。
   4. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。
