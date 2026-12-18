@@ -73,7 +73,7 @@ mod tests {
     fn matches_default_and_custom_hotkeys() {
         let config = HotkeyConfig::default();
         assert_eq!(
-            matches_action(&parse_shortcut("F8").unwrap(), &config),
+            matches_action(&parse_shortcut("Ctrl+F5").unwrap(), &config),
             Some(HotkeyAction::Analyze)
         );
         assert_eq!(

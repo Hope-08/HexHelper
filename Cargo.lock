@@ -1764,7 +1764,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hex-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "hexhelper-capture",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "hex-overlay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hexhelper-capture",
  "hexhelper-core",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "hexhelper-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fontdue",
  "hexhelper-core",
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "hexhelper-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "genai",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "hexhelper-lol-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
