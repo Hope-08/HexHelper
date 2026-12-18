@@ -244,6 +244,32 @@ struct CdragonArenaAugment {
     data_values: HashMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemotePatchMeta {
+    pub path: String,
+    pub patch: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub snapshot_at: Option<String>,
+}
+
+/// 仅拉取 ~200B 的 latest.json 探测是否有新补丁或新胜率快照，供启动与定时增量检查。
+pub async fn fetch_latest_meta(source: &SyncSource) -> Result<RemotePatchMeta, DataError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("HexHelper/0.1")
+        .build()
+        .map_err(|source_err| DataError::Request {
+            url: "client-build".to_string(),
+            source: source_err,
+        })?;
+    let repo_base = source.repo_base.trim_end_matches('/');
+    let latest_url = format!("{repo_base}/latest.json");
+    let latest_text = fetch_text(&client, &latest_url).await?;
+    parse_json(&latest_text, &latest_url)
+}
+
 pub async fn sync_and_save(
     source: &SyncSource,
     output_path: &Path,

@@ -1,8 +1,79 @@
+use serde::Serialize;
+
 use crate::data::KnowledgeBundle;
 use crate::llm::{
     localize_core_builds, AdviceCandidate, AdviceHero, AdvicePickedAugment, AdviceRequest,
 };
-use crate::ranker::{resolve_augment, resolve_hero, CandidateScore, ResolvedHero};
+use crate::ranker::{resolve_augment, resolve_hero, CandidateScore, ResolvedHero, Tag};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LocalFallbackSummary {
+    pub pick: String,
+    pub should_reroll: bool,
+    pub headline: String,
+    pub detail: String,
+}
+
+/// 无 AI 密钥或 AI 不可用时的纯本地大数据战术摘要（零延迟、零报错）。
+pub fn build_local_summary(
+    hero_name: &str,
+    hero_win_rate: f64,
+    core_builds: &[Vec<String>],
+    ranked: &[CandidateScore],
+) -> Option<LocalFallbackSummary> {
+    let best = ranked.first()?;
+    let with_samples: Vec<&CandidateScore> =
+        ranked.iter().filter(|item| item.all_games > 0).collect();
+    let all_traps = !with_samples.is_empty()
+        && with_samples
+            .iter()
+            .all(|item| item.tags.contains(&Tag::TrapWarning));
+
+    let base_wr = if hero_win_rate > 0.0 {
+        hero_win_rate
+    } else {
+        0.5
+    };
+    let delta_pct = (best.all_wilson - base_wr) * 100.0;
+    let delta_text = if delta_pct >= 0.05 {
+        format!("高于{hero_name}均值 +{delta_pct:.1}%")
+    } else if delta_pct <= -0.05 {
+        format!("低于{hero_name}均值 {delta_pct:.1}%")
+    } else {
+        format!("持平{hero_name}平均胜率")
+    };
+
+    let build_text = core_builds
+        .first()
+        .filter(|items| !items.is_empty())
+        .map(|items| format!("常用三件套：{}", items.iter().take(3).cloned().collect::<Vec<_>>().join(" › ")))
+        .unwrap_or_default();
+
+    let headline = if all_traps {
+        format!("三张胜率均偏低，建议刷新换一批 · 相对最稳【{}】", best.augment_name)
+    } else if best.tags.contains(&Tag::HighEloGem) {
+        format!("大数据首推【{}】· 高分局表现亮眼，{delta_text}", best.augment_name)
+    } else if best.all_games == 0 {
+        format!("【{}】暂无足够场次，建议结合英雄特性选择", best.augment_name)
+    } else {
+        format!("大数据首推【{}】· {delta_text}", best.augment_name)
+    };
+
+    let detail = if !build_text.is_empty() {
+        build_text
+    } else if best.top_games > 0 {
+        format!("高分局胜率 {:.1}%", best.top_win_rate * 100.0)
+    } else {
+        "已按大数据胜率自动排序".to_string()
+    };
+
+    Some(LocalFallbackSummary {
+        pick: best.augment_name.clone(),
+        should_reroll: all_traps,
+        headline,
+        detail,
+    })
+}
 
 /// 将对局上下文与 Wilson 排序结果组装为聪明层请求，供 CLI / 悬浮窗复用。
 pub fn build_advice_request(

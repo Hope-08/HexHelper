@@ -7,15 +7,47 @@ pub trait GameStateSource: Send + Sync {
     async fn fetch_state(&self) -> Result<LiveMatchContext, LolApiError>;
 }
 
-/// 当前对局的最小上下文：当前英雄、敌方阵容与已选海克斯。
+/// 当前对局的最小上下文：当前英雄、敌方阵容、游戏模式与已选海克斯。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveMatchContext {
     pub source: String,
     pub phase: String,
+    #[serde(default)]
+    pub game_mode: String,
+    #[serde(default)]
+    pub game_time_secs: u64,
     pub hero: Option<String>,
     pub enemies: Vec<String>,
     #[serde(default)]
     pub picked_augments: Vec<String>,
+}
+
+impl LiveMatchContext {
+    /// 判断当前对局模式是否可能出现海克斯强化（排除常规峡谷排位/云顶/训练营等）。
+    pub fn supports_augments(&self) -> bool {
+        let mode = self.game_mode.trim().to_ascii_uppercase();
+        if mode.is_empty() {
+            return true;
+        }
+        if matches!(
+            mode.as_str(),
+            "CLASSIC"
+                | "TFT"
+                | "PRACTICETOOL"
+                | "TUTORIAL"
+                | "TUTORIAL_MODULE_1"
+                | "TUTORIAL_MODULE_2"
+                | "TUTORIAL_MODULE_3"
+                | "SWIFTPLAY"
+                | "URF"
+                | "ARURF"
+                | "ONEFORALL"
+                | "ULTBOOK"
+        ) {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,9 +151,24 @@ pub fn parse_allgamedata(value: &Value, source: &str) -> Result<LiveMatchContext
         })
         .unwrap_or_default();
 
+    let game_data = value.get("gameData");
+    let game_mode = game_data
+        .and_then(|data| data.get("gameMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let game_time_secs = game_data
+        .and_then(|data| data.get("gameTime"))
+        .and_then(Value::as_f64)
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .map(|secs| secs.floor() as u64)
+        .unwrap_or(0);
+
     Ok(LiveMatchContext {
         source: source.to_string(),
         phase: "InProgress".to_string(),
+        game_mode,
+        game_time_secs,
         hero,
         enemies,
         picked_augments,

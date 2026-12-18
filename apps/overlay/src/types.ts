@@ -5,19 +5,17 @@ export type Protocol =
   | "gemini"
   | "ollama";
 
-export type ReasoningEffort = "none" | "low" | "medium" | "high";
+export type ReasoningEffort =
+  | "none"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export type TagKey = "high_elo_gem" | "low_sample" | "trap_warning";
 
-export type HudMode = "dock" | "hud" | "drawer";
-
-export type ProjectTheme = "eclipse" | "ember" | "frost";
-
-export interface FastItemView {
-  id: string;
-  name: string;
-  icon_path: string;
-}
+export type ProjectTheme = "eclipse" | "pyre" | "frost";
 
 export interface CandidateScore {
   query: string;
@@ -43,9 +41,7 @@ export interface FastHeroView {
   name: string;
   title: string;
   win_rate: number;
-  icon_path: string;
   core_builds: string[][];
-  core_build_items: FastItemView[];
 }
 
 export interface OcrSlotView {
@@ -57,20 +53,24 @@ export interface OcrSlotView {
   match_score: number | null;
 }
 
+export interface LocalFallbackSummary {
+  pick: string;
+  should_reroll: boolean;
+  headline: string;
+  detail: string;
+}
+
 export interface FastLayerPayload {
   analysis_id: number;
-  origin: "live" | "replay" | string;
-  source_label: string;
+  preview: boolean;
+  hud_scale: number;
   elapsed_ms: number;
-  image_width: number;
-  image_height: number;
   hero: FastHeroView;
   ocr_slots: OcrSlotView[];
   ranked: CandidateScore[];
   enemies: string[];
   picked: string[];
-  layout_source: string;
-  notice: string | null;
+  local_summary: LocalFallbackSummary | null;
 }
 
 export interface AdviceResponse {
@@ -84,24 +84,22 @@ export interface AdviceResponse {
 
 export interface SmartLayerPayload {
   analysis_id: number;
-  status: "ok" | "skipped" | "error" | string;
+  status: "ok" | "fallback" | string;
   message: string;
   profile: string | null;
   protocol: string | null;
   elapsed_ms: number;
   advice: AdviceResponse | null;
-  raw_json: string | null;
 }
 
-export interface AnalysisErrorPayload {
-  analysis_id: number;
-  message: string;
+export interface WatcherStatusPayload {
+  state: "idle" | "active" | "sleep" | "paused" | "syncing" | string;
+  label: string;
+  auto_detect: boolean;
 }
 
-export interface OverlayStatePayload {
-  click_through: boolean;
-  visible: boolean;
-  hud_mode: HudMode | string;
+export interface HudThemePayload {
+  theme: ProjectTheme | string;
 }
 
 export interface AppNoticePayload {
@@ -117,52 +115,32 @@ export interface HotkeyConfig {
 export interface StatusView {
   bundle_ready: boolean;
   bundle_error: string | null;
-  bundle_path: string;
   patch: string | null;
   seq: number | null;
   snapshot_at: string | null;
   hero_count: number;
   augment_count: number;
-  described_augment_count: number;
   ocr_ready: boolean;
-  ocr_issues: string[];
-  ocr_model_path: string;
-  ocr_dict_path: string;
-  ocr_model_bytes: number;
-  ocr_dict_lines: number;
+  det_ready: boolean;
   portable_root: string;
-  dev_fallback: boolean;
-  config_path: string | null;
   config_source: string;
-  config_save_path: string;
-  fixtures_dir: string;
-  fixtures_available: boolean;
-}
-
-export interface ModeView {
-  mode: "live" | "replay" | string;
-  replay_preset: string;
-  replay_image: string;
-  replay_match_json: string;
+  watcher: WatcherStatusPayload;
 }
 
 export interface Bootstrap {
   portable_root: string;
-  dev_fallback: boolean;
-  fixtures_available: boolean;
-  fixtures_dir: string;
-  mode: ModeView;
-  click_through: boolean;
-  hud_mode: HudMode | string;
   hotkeys: HotkeyConfig;
+  auto_detect: boolean;
+  hud_theme: string;
   status: StatusView;
 }
 
-export interface ModeRequest {
-  mode: "live" | "replay";
-  replay_preset?: string;
-  replay_image?: string;
-  replay_match_json?: string;
+export interface SyncCheckResult {
+  updated: boolean;
+  patch: string;
+  seq: number;
+  message: string;
+  status: StatusView;
 }
 
 export interface ProfileView {
@@ -191,6 +169,7 @@ export interface SettingsView {
   config_source: string;
   save_path: string;
   enabled: boolean;
+  auto_detect: boolean;
   active_profile: string;
   timeout_ms: number;
   profiles: ProfileView[];
@@ -212,6 +191,7 @@ export interface ProfileInput {
 
 export interface SaveSettingsRequest {
   enabled: boolean;
+  auto_detect: boolean;
   active_profile: string;
   timeout_ms: number;
   profiles: ProfileInput[];
@@ -226,60 +206,9 @@ export interface TestConnectionResult {
   elapsed_ms: number;
 }
 
-export interface OcrEnsureResult {
-  status: StatusView;
-  downloaded: string[];
-  skipped: string[];
-  messages: string[];
-}
-
-export interface NormRect {
-  dx: number;
-  dy: number;
-  w: number;
-  h: number;
-}
-
-export interface LayoutConfig {
-  slots: NormRect[];
-}
-
-export interface PixelBox {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export interface CalibrationFrameInfo {
-  image_data_url: string;
-  width: number;
-  height: number;
-  source: string;
-}
-
-export interface CalibrationView {
-  frame: CalibrationFrameInfo | null;
-  layout: LayoutConfig;
-  default_layout: LayoutConfig;
-  layout_path: string | null;
-  layout_exists: boolean;
-}
-
-export interface LoadCalibrationRequest {
-  preset?: string;
-  image_path?: string;
-}
-
-export interface CalibrationOcrResult {
-  elapsed_ms: number;
-  layout: LayoutConfig;
-  slots: OcrSlotView[];
-}
-
-export interface SaveLayoutResult {
-  path: string;
-  width: number;
-  height: number;
-  layout: LayoutConfig;
+export interface ListModelsRequest {
+  profile_name: string | null;
+  protocol: Protocol;
+  base_url: string;
+  api_key: string | null;
 }

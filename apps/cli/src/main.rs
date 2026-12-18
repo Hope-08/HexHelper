@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use hexhelper_capture::{
-    load_image, match_slots_to_bundle, recognize_layout, render_augment_screenshot, save_png,
-    LayoutConfig, OnnxOcrEngine, DEFAULT_LAYOUT_DIR, DEFAULT_OCR_DIR, OCR_DICT_FILE,
-    OCR_DICT_URLS, OCR_MIN_DICT_LINES, OCR_MIN_MODEL_BYTES, OCR_MODEL_FILE, OCR_MODEL_URLS,
-    SAMPLE_AUGMENT_NAMES,
+    ensure_ocr_assets, load_image, match_slots_to_bundle, recognize_layout,
+    render_augment_screenshot, save_png, LayoutConfig, OnnxOcrEngine, DEFAULT_LAYOUT_DIR,
+    DEFAULT_OCR_DIR, SAMPLE_AUGMENT_NAMES,
 };
 use hexhelper_core::{
     load_bundle, localize_core_builds, rank_candidates, resolve_augment, resolve_hero,
@@ -171,130 +169,12 @@ async fn run_advise(
 
 async fn run_download_ocr(dir: Option<&Path>) -> Result<(), String> {
     let dir = dir.unwrap_or_else(|| Path::new(DEFAULT_OCR_DIR));
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("创建 OCR 目录 {} 失败: {error}", dir.display()))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(10))
-        .no_proxy()
-        .user_agent("HexHelper/0.1")
-        .build()
-        .map_err(|error| format!("构建下载客户端失败: {error}"))?;
-
-    ensure_asset(
-        &client,
-        &dir.join(OCR_MODEL_FILE),
-        OCR_MODEL_URLS,
-        "PP-OCRv4 中文识别模型",
-        |bytes| {
-            if (bytes.len() as u64) < OCR_MIN_MODEL_BYTES {
-                return Err(format!(
-                    "文件过小 ({} < {OCR_MIN_MODEL_BYTES} bytes)",
-                    bytes.len()
-                ));
-            }
-            if bytes.windows(5).any(|window| window.eq_ignore_ascii_case(b"<html")) {
-                return Err("返回内容疑似 HTML 错误页".to_string());
-            }
-            Ok(())
-        },
-    )
-    .await?;
-    ensure_asset(
-        &client,
-        &dir.join(OCR_DICT_FILE),
-        OCR_DICT_URLS,
-        "PP-OCRv4 中文字符字典",
-        |bytes| {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|error| format!("字典不是合法 UTF-8: {error}"))?;
-            let lines = text.lines().count();
-            if lines < OCR_MIN_DICT_LINES {
-                return Err(format!("字典行数过少 ({lines} < {OCR_MIN_DICT_LINES})"));
-            }
-            Ok(())
-        },
-    )
-    .await?;
+    let report = ensure_ocr_assets(dir).await?;
+    for message in report.messages {
+        println!("{message}");
+    }
     println!("OCR 模型就绪目录: {}", dir.display());
     Ok(())
-}
-
-async fn ensure_asset(
-    client: &reqwest::Client,
-    path: &Path,
-    urls: &[&str],
-    label: &str,
-    validate: impl Fn(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    if path.exists() {
-        let existing = std::fs::read(path)
-            .map_err(|error| format!("读取已有文件 {} 失败: {error}", path.display()))?;
-        if validate(&existing).is_ok() {
-            println!("{label} 已存在且校验通过，跳过下载: {}", path.display());
-            return Ok(());
-        }
-        println!("{label} 已存在但校验失败，重新下载: {}", path.display());
-    }
-
-    let mut errors = Vec::new();
-    for round in 0..3 {
-        for url in urls {
-            let response = match client.get(*url).send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    let mut detail = format!("{error}");
-                    let mut source = std::error::Error::source(&error);
-                    while let Some(cause) = source {
-                        detail.push_str(&format!(": {cause}"));
-                        source = cause.source();
-                    }
-                    errors.push(format!("{url} -> 请求失败: {detail}"));
-                    continue;
-                }
-            };
-            let status = response.status();
-            if !status.is_success() {
-                errors.push(format!("{url} -> HTTP {status}"));
-                continue;
-            }
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    errors.push(format!("{url} -> 读取响应失败: {error}"));
-                    continue;
-                }
-            };
-            if let Err(error) = validate(&bytes) {
-                errors.push(format!("{url} -> 校验失败: {error}"));
-                continue;
-            }
-            write_atomic(path, &bytes)?;
-            println!("已下载 {label}: {} ({} bytes)", path.display(), bytes.len());
-            return Ok(());
-        }
-        if round < 2 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-    Err(format!(
-        "下载 {label} 失败，已尝试全部镜像:\n  {}",
-        errors.join("\n  ")
-    ))
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("part");
-    std::fs::write(&tmp, bytes)
-        .map_err(|error| format!("写入临时文件 {} 失败: {error}", tmp.display()))?;
-    if path.exists() {
-        std::fs::remove_file(path)
-            .map_err(|error| format!("替换旧文件 {} 失败: {error}", path.display()))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("重命名 {} 失败: {error}", path.display())
-    })
 }
 
 async fn run_replay(

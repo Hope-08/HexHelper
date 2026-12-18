@@ -36,6 +36,7 @@ pub struct SettingsView {
     pub config_source: String,
     pub save_path: String,
     pub enabled: bool,
+    pub auto_detect: bool,
     pub active_profile: String,
     pub timeout_ms: u64,
     pub profiles: Vec<ProfileView>,
@@ -66,6 +67,8 @@ pub struct ProfileInput {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveSettingsRequest {
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_detect: Option<bool>,
     pub active_profile: String,
     pub timeout_ms: u64,
     pub profiles: Vec<ProfileInput>,
@@ -127,6 +130,7 @@ pub fn build_settings_view(loaded: &LoadedConfig) -> SettingsView {
         config_source: loaded.source.clone(),
         save_path: loaded.save_path.display().to_string(),
         enabled: loaded.config.llm.enabled,
+        auto_detect: loaded.config.auto_detect,
         active_profile: loaded.config.llm.active_profile.clone(),
         timeout_ms: loaded.config.llm.timeout_ms,
         profiles,
@@ -204,13 +208,14 @@ pub fn apply_settings(
     }
     let hotkeys = HotkeyConfig {
         trigger_analyze: request.hotkeys.trigger_analyze.trim().to_string(),
-        toggle_click_through: request.hotkeys.toggle_click_through.trim().to_string(),
+        toggle_click_through: if request.hotkeys.toggle_click_through.trim().is_empty() {
+            loaded.config.hotkeys.toggle_click_through.clone()
+        } else {
+            request.hotkeys.toggle_click_through.trim().to_string()
+        },
         toggle_visibility: request.hotkeys.toggle_visibility.trim().to_string(),
     };
-    if hotkeys.trigger_analyze.is_empty()
-        || hotkeys.toggle_click_through.is_empty()
-        || hotkeys.toggle_visibility.is_empty()
-    {
+    if hotkeys.trigger_analyze.is_empty() || hotkeys.toggle_visibility.is_empty() {
         return Err("全局热键不能为空".to_string());
     }
 
@@ -222,6 +227,7 @@ pub fn apply_settings(
             profiles,
         },
         hotkeys,
+        auto_detect: request.auto_detect.unwrap_or(loaded.config.auto_detect),
     })
 }
 
@@ -293,6 +299,7 @@ mod tests {
         let loaded = loaded_from(text);
         let request = SaveSettingsRequest {
             enabled: true,
+            auto_detect: Some(true),
             active_profile: "p1".to_string(),
             timeout_ms: 6000,
             profiles: vec![

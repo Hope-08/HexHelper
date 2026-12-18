@@ -29,7 +29,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetWindowRect, GetWindowTextW, IsWindowVisible,
     };
 
     struct SearchState {
@@ -153,6 +154,28 @@ mod imp {
             window_height,
         })
     }
+
+    /// 仅当英雄联盟游戏窗口处于前台时返回 true，防止切出游戏后 HUD 挡桌面。
+    pub fn is_lol_foreground() -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        let title = window_title(fg);
+        let class = window_class(fg);
+        score_window(&title, &class) > 0
+    }
+
+    /// 只读获取当前鼠标屏幕物理坐标，用于选卡界面消失瞬间无感推断已拿海克斯。
+    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        let ok = unsafe { GetCursorPos(&mut pt) };
+        if ok == 0 {
+            None
+        } else {
+            Some((pt.x, pt.y))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -170,6 +193,14 @@ mod imp {
             "仅支持 Windows 平台的外部窗口截屏".to_string(),
         ))
     }
+
+    pub fn is_lol_foreground() -> bool {
+        false
+    }
+
+    pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+        None
+    }
 }
 
-pub use imp::{client_area_from_hwnd, find_lol_window};
+pub use imp::{client_area_from_hwnd, cursor_screen_pos, find_lol_window, is_lol_foreground};

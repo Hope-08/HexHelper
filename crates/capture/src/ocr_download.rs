@@ -2,17 +2,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::ocr::{
-    OCR_DICT_FILE, OCR_DICT_URLS, OCR_MIN_DICT_LINES, OCR_MIN_MODEL_BYTES, OCR_MODEL_FILE,
-    OCR_MODEL_URLS,
+    OCR_DET_MODEL_FILE, OCR_DET_MODEL_URLS, OCR_DICT_FILE, OCR_DICT_URLS, OCR_MIN_DICT_LINES,
+    OCR_MIN_MODEL_BYTES, OCR_MODEL_FILE, OCR_MODEL_URLS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrAssetsStatus {
     pub model_path: PathBuf,
+    pub det_model_path: PathBuf,
     pub dict_path: PathBuf,
     pub model_bytes: u64,
+    pub det_model_bytes: u64,
     pub dict_lines: usize,
     pub model_ready: bool,
+    pub det_ready: bool,
     pub dict_ready: bool,
     pub ready: bool,
     pub issues: Vec<String>,
@@ -29,6 +32,7 @@ pub struct OcrAssetsReport {
 /// 检查 OCR 模型与字典是否就绪（仅本地文件校验，不访问网络）。
 pub fn ocr_assets_status(dir: &Path) -> OcrAssetsStatus {
     let model_path = dir.join(OCR_MODEL_FILE);
+    let det_model_path = dir.join(OCR_DET_MODEL_FILE);
     let dict_path = dir.join(OCR_DICT_FILE);
     let mut issues = Vec::new();
 
@@ -51,6 +55,11 @@ pub fn ocr_assets_status(dir: &Path) -> OcrAssetsStatus {
         true
     };
 
+    let det_model_bytes = std::fs::metadata(&det_model_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let det_ready = det_model_bytes >= OCR_MIN_MODEL_BYTES && !file_prefix_contains_html(&det_model_path);
+
     let mut dict_lines = 0usize;
     let dict_ready = match std::fs::read(&dict_path) {
         Ok(bytes) => match validate_dict_bytes(&bytes) {
@@ -71,10 +80,13 @@ pub fn ocr_assets_status(dir: &Path) -> OcrAssetsStatus {
 
     OcrAssetsStatus {
         model_path,
+        det_model_path,
         dict_path,
         model_bytes,
+        det_model_bytes,
         dict_lines,
         model_ready,
+        det_ready,
         dict_ready,
         ready: model_ready && dict_ready,
         issues,
@@ -137,6 +149,17 @@ pub async fn ensure_ocr_assets(dir: &Path) -> Result<OcrAssetsReport, String> {
         &dir.join(OCR_MODEL_FILE),
         OCR_MODEL_URLS,
         "PP-OCRv4 中文识别模型",
+        validate_model_bytes,
+        &mut downloaded,
+        &mut skipped,
+        &mut messages,
+    )
+    .await?;
+    ensure_asset(
+        &client,
+        &dir.join(OCR_DET_MODEL_FILE),
+        OCR_DET_MODEL_URLS,
+        "PP-OCRv4 文本检测模型",
         validate_model_bytes,
         &mut downloaded,
         &mut skipped,

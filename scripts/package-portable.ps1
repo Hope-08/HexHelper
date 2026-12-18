@@ -7,6 +7,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $exePath = Join-Path $root "target\release\hex-overlay.exe"
 $exampleConfig = Join-Path $root "config.example.json"
+$ocrDir = Join-Path $root "data\models\ocr"
+$bundlePath = Join-Path $root "data\cache\knowledge_bundle.json"
 
 if (-not (Test-Path $exePath)) {
     if ($SkipBuild) {
@@ -41,43 +43,59 @@ New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 Copy-Item -Path $exePath -Destination (Join-Path $outDir "hex-overlay.exe") -Force
 Copy-Item -Path $exampleConfig -Destination (Join-Path $outDir "config.example.json") -Force
 
+# 内置全套本地识图模型（rec + det + dict），拷贝到新电脑开箱即用
+$ocrFiles = @(
+    "ch_PP-OCRv4_rec_infer.onnx",
+    "ch_PP-OCRv4_det_infer.onnx",
+    "ppocr_keys_v1.txt"
+)
+$outOcrDir = Join-Path $outDir "data\models\ocr"
+New-Item -ItemType Directory -Path $outOcrDir -Force | Out-Null
+foreach ($file in $ocrFiles) {
+    $src = Join-Path $ocrDir $file
+    if (-not (Test-Path $src)) {
+        throw "缺少本地识图模型: $src（请先运行 cargo run -p hex-cli -- download-ocr）"
+    }
+    Copy-Item -Path $src -Destination (Join-Path $outOcrDir $file) -Force
+}
+
+# 内置一份初始胜率库种子（启动及每 6 小时会自动静默热更新到最新补丁）
+if (Test-Path $bundlePath) {
+    $outCacheDir = Join-Path $outDir "data\cache"
+    New-Item -ItemType Directory -Path $outCacheDir -Force | Out-Null
+    Copy-Item -Path $bundlePath -Destination (Join-Path $outCacheDir "knowledge_bundle.json") -Force
+}
+
 $readme = @"
-HexHelper 绿色便携版 使用说明
-================================
+HexHelper 2.0 绿色便携版 使用说明
+==================================
 
-1. 启动
-   将整个 HexHelper-Portable 目录拷贝到任意电脑/任意位置，双击 hex-overlay.exe 运行。
-   支持 Windows 10/11 x64（Win11 自带 WebView2 运行时）。
+1. 开箱即用（零下载、零校准、不填密钥也能用）
+   将整个 HexHelper-Portable 目录拷贝到任意电脑，双击 hex-overlay.exe 即可运行。
+   内置全套本地识图模型与初始胜率库；启动后及每 6 小时自动静默检查新补丁热更新。
 
-2. 首次配置
-   - 点击顶栏齿轮图标打开「设置与源计划配色」：可一键切换 源计划·暗蚀 / 炙焰 / 寒锋 主题，
-     并点击「更新最新胜率与图标」和「检查 / 下载识图组件」。
-   - AI 选卡顾问：支持 5 种接口协议（OpenAI 兼容 / OpenAI 新版接口 / Claude / Gemini / Ollama），
-     可填写接口地址、API 密钥、模型名称、思考模式与回答字数上限，保存后可点击「测一下能不能连上」。
-   - 配置优先级：config.local.json > config.json > config.example.json。
-     界面保存默认写入便携目录下已存在的 config.local.json，否则写入 config.json；
-     绝不修改 config.example.json。
+2. 游戏画面设置
+   请将《英雄联盟》显示模式设为「无边框」或「窗口化」（独占全屏会遮住悬浮条）。
 
-3. 快捷键（默认，可在设置抽屉修改）
-   - F8  识别海克斯（收起态时自动展开横向三列战卡，先出大数据排名，再补齐 AI 建议）
-   - F9  切换鼠标点穿透 / 可点击模式
-   - F10 收起为屏幕顶部光刃胶囊 / 重新展开横向战卡
+3. 全自动局内体验
+   - 点主控窗右上角 × 会缩进系统托盘后台守望（右键托盘图标可打开主界面或彻底退出）。
+   - 进入海克斯大乱斗后自动守望；普通排位/云顶等非海克斯模式自动 0 负载休眠。
+   - 弹出三选一卡片时，局内全息顶条自动对齐到三张卡正上方；点刷新自动重算；选完自动隐身。
+   - 局内悬浮条永久鼠标穿透、永不抢焦点，不挡点卡；切出游戏瞬间自动隐藏。
 
-4. 使用模式
-   - 游戏实机：依次读取 127.0.0.1:2999 局内只读接口 -> 只读 LCU -> 外部窗口截屏。
-     未开局时会给出温和提示，绝不进行任何内存读写、注入或模拟输入。
-   - 模拟体验：在待机空态或「框选对齐」抽屉中可直接体验 1080p / 21:9 示例画面（便携目录含 fixtures 时可用），
-     并支持在卡片上标记「已拿」以及在顶栏一键清空开新局。
+4. 选配 AI 选卡顾问
+   - 不填 API 密钥时，自动使用本地大数据胜率与战术摘要兜底，绝不报错。
+   - 填写密钥后（支持 OpenAI 兼容 / OpenAI 新版 / Claude / Gemini / Ollama），
+     异步叠加阵容联动、敌方针对与出装变阵建议。
+   - 配置按 config.local.json > config.json > config.example.json 读取；绝不修改 config.example.json。
 
-5. 框选对齐
-   点击顶栏准星图标打开「框选对齐」，拖动 3 个红框套住三张卡标题，
-   点击「测一下能不能认准」验证后，点「记住这个位置」写入 data/layout_{W}x{H}.json。
+5. 兜底快捷键（可在主控窗点击输入框直接按键录制）
+   - F8   手动强刷识卡
+   - F10  紧急隐藏 / 显示悬浮条
 
-6. 数据与隐私
-   - 运行时自动生成 data/cache/knowledge_bundle.json、data/cache/assets/（英雄/装备/海克斯图标缓存）、
-     data/models/ocr/、data/layout_*.json。
-   - config.local.json / config.json 可能包含 API 密钥，请勿分享或再次打包。
-   - 本工具仅使用官方只读局内接口、只读 LCU GET 与外部截屏，符合安全红线。
+6. 安全与隐私
+   - 仅使用官方只读局内接口 (127.0.0.1:2999)、只读 LCU GET 与外部窗口截屏，零内存读写、零注入。
+   - config.local.json / config.json 可能包含 API 密钥，请勿分享或重新打包。
 "@
 $readmePath = Join-Path $outDir "使用说明.txt"
 [System.IO.File]::WriteAllText($readmePath, $readme, [System.Text.UTF8Encoding]::new($true))
@@ -89,7 +107,8 @@ if (Test-Path $forbidden) {
 }
 
 Write-Host "便携目录已生成: $outDir"
-Get-ChildItem -Path $outDir | Sort-Object Name | ForEach-Object {
-    Write-Host ("  - {0} ({1} bytes)" -f $_.Name, $_.Length)
+Get-ChildItem -Path $outDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+    $rel = $_.FullName.Substring($outDir.Length + 1)
+    Write-Host ("  - {0} ({1:N1} MB)" -f $rel, ($_.Length / 1MB))
 }
 Write-Host "请将整个目录拷贝到目标电脑运行；不要附带 config.local.json。"

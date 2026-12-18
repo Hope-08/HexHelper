@@ -4,9 +4,8 @@ const THEME_STORAGE_KEY = "hexhelper.project.theme";
 
 export function loadSavedTheme(): ProjectTheme {
   const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (saved === "ember" || saved === "frost" || saved === "eclipse") {
-    return saved;
-  }
+  if (saved === "pyre" || saved === "ember") return "pyre";
+  if (saved === "frost" || saved === "eclipse") return saved;
   return "eclipse";
 }
 
@@ -39,13 +38,6 @@ export function pct(value: number, digits = 1): string {
   return `${(value * 100).toFixed(digits)}%`;
 }
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
 export function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return "--";
   return value.toLocaleString("zh-CN");
@@ -58,33 +50,7 @@ export function formatCompactGames(games: number): string {
 }
 
 export function protocolLabel(protocol: string): string {
-  switch (protocol) {
-    case "openai_chat":
-      return "OpenAI 兼容";
-    case "openai_responses":
-      return "OpenAI 新版接口";
-    case "anthropic":
-      return "Claude (Anthropic)";
-    case "gemini":
-      return "Gemini";
-    case "ollama":
-      return "Ollama";
-    default:
-      return protocol || "未知接口";
-  }
-}
-
-export function rarityLabel(rarity: string): string {
-  switch (rarity) {
-    case "prismatic":
-      return "棱彩";
-    case "gold":
-      return "黄金";
-    case "silver":
-      return "白银";
-    default:
-      return "强化";
-  }
+  return protocol || "openai_chat";
 }
 
 export function computeTier(
@@ -117,30 +83,37 @@ export function tagMeta(tag: string): { label: string; cls: string } {
   }
 }
 
-/** 提炼海克斯简短效果摘要，保证次卡清爽一行/两行展示，完整数值靠 tooltip 呈现。 */
-export function compactDesc(raw: string, maxLen = 22): string {
-  const cleaned = raw.replace(/\s+/g, " ").trim();
-  if (!cleaned) return "海克斯强化效果";
-  const firstClause = cleaned.split(/[。！？；]/)[0]?.trim() || cleaned;
-  if (firstClause.length <= maxLen) return firstClause;
-  return `${firstClause.slice(0, maxLen)}…`;
-}
+/** 将浏览器 KeyboardEvent 录制成 Tauri 全局快捷键格式（如 Alt+H、F8、Ctrl+Shift+A）。 */
+export function recordShortcutFromEvent(event: KeyboardEvent): string | null {
+  const key = event.key;
+  if (["Control", "Shift", "Alt", "Meta", "Process", "Dead"].includes(key)) {
+    return null;
+  }
+  const mods: string[] = [];
+  if (event.ctrlKey) mods.push("Ctrl");
+  if (event.altKey) mods.push("Alt");
+  if (event.shiftKey) mods.push("Shift");
 
-/** 当图标尚未缓存或网络离线时渲染精致源计划六边形矢量徽章。 */
-export function fallbackAugmentSvg(rarity: string): string {
-  const tone =
-    rarity === "prismatic"
-      ? "#d8b4fe"
-      : rarity === "gold"
-        ? "#e7c17a"
-        : "#9aa4bc";
-  return `
-    <svg class="aug-svg-fallback" viewBox="0 0 48 48" aria-hidden="true">
-      <polygon points="24,4 41,14 41,34 24,44 7,34 7,14" fill="rgba(255,255,255,0.03)" stroke="${tone}" stroke-width="1.8"/>
-      <polygon points="24,11 35,17.5 35,30.5 24,37 13,30.5 13,17.5" fill="none" stroke="${tone}" stroke-opacity="0.55" stroke-width="1.2"/>
-      <polygon points="24,17 30,24 24,31 18,24" fill="${tone}" fill-opacity="0.82"/>
-    </svg>
-  `;
+  let normalized = "";
+  if (/^F([1-9]|1[0-2])$/i.test(key)) {
+    normalized = key.toUpperCase();
+  } else if (key.length === 1 && /[a-z0-9]/i.test(key)) {
+    normalized = key.toUpperCase();
+  } else if (key === "`" || key === "~") {
+    normalized = "Backquote";
+  } else if (key === "Tab") {
+    normalized = "Tab";
+  } else if (key === "Escape") {
+    return null;
+  } else {
+    return null;
+  }
+
+  // 单字母/数字必须配合修饰键，避免把 QWER/1234 技能键抢走。
+  if (mods.length === 0 && !normalized.startsWith("F") && normalized !== "Backquote") {
+    return null;
+  }
+  return [...mods, normalized].join("+");
 }
 
 export function requireElement<T extends HTMLElement>(
@@ -169,5 +142,5 @@ export function showToast(message: string, kind: "info" | "error" = "info"): voi
   window.clearTimeout((toast as HTMLDivElement & { _timer?: number })._timer);
   (current as HTMLDivElement & { _timer?: number })._timer = window.setTimeout(() => {
     current.classList.remove("visible");
-  }, 3200);
+  }, 3000);
 }

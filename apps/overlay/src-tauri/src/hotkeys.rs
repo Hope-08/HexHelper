@@ -7,7 +7,6 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     Analyze,
-    ToggleClickThrough,
     ToggleVisibility,
 }
 
@@ -19,11 +18,11 @@ pub fn parse_shortcut(raw: &str) -> Result<Shortcut, String> {
     Shortcut::from_str(trimmed).map_err(|error| format!("热键 '{trimmed}' 无效: {error}"))
 }
 
+/// 2.0 仅注册「手动识卡」与「紧急显隐 HUD」两个热键；局内 HUD 永久鼠标穿透，不再占用 F9。
 pub fn validate_hotkeys(hotkeys: &HotkeyConfig) -> Result<(), String> {
     let entries = [
-        ("触发识卡", &hotkeys.trigger_analyze),
-        ("切换鼠标穿透", &hotkeys.toggle_click_through),
-        ("显隐浮窗", &hotkeys.toggle_visibility),
+        ("手动识卡", &hotkeys.trigger_analyze),
+        ("显隐悬浮条", &hotkeys.toggle_visibility),
     ];
     let mut ids = Vec::new();
     for (label, raw) in entries {
@@ -39,7 +38,6 @@ pub fn validate_hotkeys(hotkeys: &HotkeyConfig) -> Result<(), String> {
 pub fn matches_action(shortcut: &Shortcut, hotkeys: &HotkeyConfig) -> Option<HotkeyAction> {
     let candidates = [
         (HotkeyAction::Analyze, &hotkeys.trigger_analyze),
-        (HotkeyAction::ToggleClickThrough, &hotkeys.toggle_click_through),
         (HotkeyAction::ToggleVisibility, &hotkeys.toggle_visibility),
     ];
     for (action, raw) in candidates {
@@ -58,11 +56,7 @@ pub fn register_hotkeys<R: Runtime>(app: &AppHandle<R>, hotkeys: &HotkeyConfig) 
     global
         .unregister_all()
         .map_err(|error| format!("清理旧全局热键失败: {error}"))?;
-    for raw in [
-        &hotkeys.trigger_analyze,
-        &hotkeys.toggle_click_through,
-        &hotkeys.toggle_visibility,
-    ] {
+    for raw in [&hotkeys.trigger_analyze, &hotkeys.toggle_visibility] {
         let shortcut = parse_shortcut(raw)?;
         global
             .register(shortcut)
@@ -83,28 +77,25 @@ mod tests {
             Some(HotkeyAction::Analyze)
         );
         assert_eq!(
-            matches_action(&parse_shortcut("F9").unwrap(), &config),
-            Some(HotkeyAction::ToggleClickThrough)
-        );
-        assert_eq!(
             matches_action(&parse_shortcut("F10").unwrap(), &config),
             Some(HotkeyAction::ToggleVisibility)
         );
-        assert_eq!(matches_action(&parse_shortcut("F7").unwrap(), &config), None);
+        // F9 不再占用
+        assert_eq!(matches_action(&parse_shortcut("F9").unwrap(), &config), None);
 
         let custom = HotkeyConfig {
-            trigger_analyze: "Ctrl+Shift+A".to_string(),
+            trigger_analyze: "Alt+H".to_string(),
             toggle_click_through: "F9".to_string(),
-            toggle_visibility: "F10".to_string(),
+            toggle_visibility: "Alt+X".to_string(),
         };
         validate_hotkeys(&custom).unwrap();
         assert_eq!(
-            matches_action(&parse_shortcut("Ctrl+Shift+A").unwrap(), &custom),
+            matches_action(&parse_shortcut("Alt+H").unwrap(), &custom),
             Some(HotkeyAction::Analyze)
         );
         assert_eq!(
-            matches_action(&parse_shortcut("F9").unwrap(), &custom),
-            Some(HotkeyAction::ToggleClickThrough)
+            matches_action(&parse_shortcut("Alt+X").unwrap(), &custom),
+            Some(HotkeyAction::ToggleVisibility)
         );
     }
 
@@ -112,8 +103,8 @@ mod tests {
     fn rejects_duplicate_and_empty_hotkeys() {
         let duplicate = HotkeyConfig {
             trigger_analyze: "F8".to_string(),
-            toggle_click_through: "F8".to_string(),
-            toggle_visibility: "F10".to_string(),
+            toggle_click_through: "F9".to_string(),
+            toggle_visibility: "F8".to_string(),
         };
         assert!(validate_hotkeys(&duplicate).is_err());
 

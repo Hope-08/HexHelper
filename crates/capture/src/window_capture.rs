@@ -5,6 +5,13 @@ use crate::error::CaptureError;
 use crate::frame::FrameCapturer;
 use crate::window::{client_area_from_hwnd, find_lol_window, ClientArea};
 
+/// 带游戏客户区物理屏幕坐标的截屏结果，用于双屏/窗口化精准对齐悬浮 HUD。
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub image: RgbaImage,
+    pub client_area: ClientArea,
+}
+
 /// 外部窗口截屏器：使用 xcap（Windows Graphics Capture）只读截取 LOL 客户区。
 pub struct XcapFrameCapturer;
 
@@ -13,10 +20,8 @@ impl XcapFrameCapturer {
         enable_per_monitor_v2()?;
         Ok(Self)
     }
-}
 
-impl FrameCapturer for XcapFrameCapturer {
-    fn capture(&self) -> Result<RgbaImage, CaptureError> {
+    pub fn capture_with_area(&self) -> Result<CapturedFrame, CaptureError> {
         enable_per_monitor_v2()?;
         let hwnd = find_lol_window()?;
         let area = client_area_from_hwnd(hwnd)?;
@@ -44,8 +49,49 @@ impl FrameCapturer for XcapFrameCapturer {
         let full = target
             .capture_image()
             .map_err(|error| CaptureError::Window(format!("窗口截屏失败: {error}")))?;
-        crop_client_area(&full, &area)
+        let image = crop_client_area(&full, &area)?;
+        Ok(CapturedFrame {
+            image,
+            client_area: area,
+        })
     }
+}
+
+impl FrameCapturer for XcapFrameCapturer {
+    fn capture(&self) -> Result<RgbaImage, CaptureError> {
+        Ok(self.capture_with_area()?.image)
+    }
+}
+
+/// 计算画面中部区域 8x8 灰度缩略指纹（<1ms），用于后台守望跳过静止帧。
+pub fn center_frame_signature(image: &RgbaImage) -> [u8; 64] {
+    let mut sig = [0u8; 64];
+    let w = image.width();
+    let h = image.height();
+    if w < 16 || h < 16 {
+        return sig;
+    }
+    let x0 = w / 6;
+    let y0 = h / 4;
+    let rw = (w * 2 / 3).max(8);
+    let rh = (h / 2).max(8);
+    for gy in 0..8u32 {
+        for gx in 0..8u32 {
+            let px = (x0 + (gx * rw) / 8).min(w - 1);
+            let py = (y0 + (gy * rh) / 8).min(h - 1);
+            let p = image.get_pixel(px, py);
+            sig[(gy * 8 + gx) as usize] =
+                ((p[0] as u16 * 30 + p[1] as u16 * 59 + p[2] as u16 * 11) / 100) as u8;
+        }
+    }
+    sig
+}
+
+pub fn signature_diff(a: &[u8; 64], b: &[u8; 64]) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y) as u32)
+        .sum()
 }
 
 /// 从整窗截屏中裁剪出客户区（兼容窗口边框与 DPI 缩放）。

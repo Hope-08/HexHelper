@@ -233,6 +233,8 @@ fn to_genai_reasoning_effort(effort: ReasoningEffort) -> GenaiReasoningEffort {
         ReasoningEffort::Low => GenaiReasoningEffort::Low,
         ReasoningEffort::Medium => GenaiReasoningEffort::Medium,
         ReasoningEffort::High => GenaiReasoningEffort::High,
+        ReasoningEffort::XHigh => GenaiReasoningEffort::XHigh,
+        ReasoningEffort::Max => GenaiReasoningEffort::Max,
     }
 }
 

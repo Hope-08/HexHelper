@@ -10,12 +10,19 @@ use crate::error::CaptureError;
 
 pub const DEFAULT_OCR_DIR: &str = "data/models/ocr";
 pub const OCR_MODEL_FILE: &str = "ch_PP-OCRv4_rec_infer.onnx";
+pub const OCR_DET_MODEL_FILE: &str = "ch_PP-OCRv4_det_infer.onnx";
 pub const OCR_DICT_FILE: &str = "ppocr_keys_v1.txt";
 pub const OCR_MODEL_URLS: &[&str] = &[
     "https://hf-mirror.net/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
     "https://aifasthub.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
     "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
     "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx",
+];
+pub const OCR_DET_MODEL_URLS: &[&str] = &[
+    "https://hf-mirror.net/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    "https://aifasthub.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    "https://hf-mirror.com/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
+    "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx",
 ];
 pub const OCR_DICT_URLS: &[&str] = &[
     "https://fastly.jsdelivr.net/gh/PaddlePaddle/PaddleOCR@main/ppocr/utils/ppocr_keys_v1.txt",
@@ -34,6 +41,10 @@ pub fn default_ocr_dir() -> PathBuf {
 
 pub fn default_ocr_model_path() -> PathBuf {
     default_ocr_dir().join(OCR_MODEL_FILE)
+}
+
+pub fn default_ocr_det_model_path() -> PathBuf {
+    default_ocr_dir().join(OCR_DET_MODEL_FILE)
 }
 
 pub fn default_ocr_dict_path() -> PathBuf {

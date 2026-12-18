@@ -1,19 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Bootstrap,
-  CalibrationOcrResult,
-  CalibrationView,
-  FastLayerPayload,
-  HudMode,
-  LoadCalibrationRequest,
-  ModeRequest,
-  ModeView,
-  OcrEnsureResult,
-  PixelBox,
-  SaveLayoutResult,
+  HotkeyConfig,
+  ListModelsRequest,
+  ProjectTheme,
   SaveSettingsRequest,
   SettingsView,
   StatusView,
+  SyncCheckResult,
   TestConnectionResult,
 } from "./types";
 
@@ -34,38 +28,29 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 export const api = {
   bootstrap: () => call<Bootstrap>("get_bootstrap"),
   getStatus: () => call<StatusView>("get_status"),
-  setMode: (request: ModeRequest) => call<ModeView>("set_mode", { request }),
-  triggerAnalysis: () => call<void>("trigger_analysis"),
-  markPicked: (name: string) => call<string[]>("mark_picked", { name }),
-  clearPicked: () => call<string[]>("clear_picked"),
-  toggleClickThrough: () => call<boolean>("toggle_click_through"),
-  setClickThrough: (enabled: boolean) =>
-    call<boolean>("set_click_through", { enabled }),
-  toggleVisibility: () => call<boolean>("toggle_visibility"),
-  setHudMode: (mode: HudMode) => call<string>("set_hud_mode", { mode }),
-  resolveGameAssets: (paths: string[]) =>
-    call<Record<string, string>>("resolve_game_assets", { paths }),
+  setAutoDetect: (enabled: boolean) => call<boolean>("set_auto_detect", { enabled }),
+  setHudTheme: (theme: ProjectTheme) => call<string>("set_hud_theme", { theme }),
+  previewHud: () => call<void>("preview_hud"),
+  triggerManualAnalyze: () => call<void>("trigger_manual_analyze"),
   getSettings: () => call<SettingsView>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) =>
     call<SettingsView>("save_settings", { request }),
+  saveHotkeys: (hotkeysInput: HotkeyConfig) =>
+    call<HotkeyConfig>("save_hotkeys", { hotkeysInput }),
+  listModels: (request: ListModelsRequest) =>
+    call<string[]>("list_models", { request }),
   testLlmConnection: () => call<TestConnectionResult>("test_llm_connection"),
-  syncData: () => call<StatusView>("sync_data"),
-  ensureOcrModels: () => call<OcrEnsureResult>("ensure_ocr_models"),
-  getCalibrationView: () => call<CalibrationView>("get_calibration_view"),
-  loadCalibrationFrame: (request: LoadCalibrationRequest) =>
-    call<CalibrationView>("load_calibration_frame", { request }),
-  testCalibrationOcr: (boxes: PixelBox[]) =>
-    call<CalibrationOcrResult>("test_calibration_ocr", { boxes }),
-  saveCalibrationLayout: (boxes: PixelBox[]) =>
-    call<SaveLayoutResult>("save_calibration_layout", { boxes }),
+  checkSyncData: (force = false) => call<SyncCheckResult>("check_sync_data", { force }),
+  minimizeMainWindow: () => call<void>("minimize_main_window"),
+  hideMainWindow: () => call<void>("hide_main_window"),
 };
 
 export const eventNames = {
-  fast: "analysis-fast",
-  smart: "analysis-smart",
-  error: "analysis-error",
-  overlayState: "overlay-state",
+  hudFast: "hud-fast",
+  hudSmart: "hud-smart",
+  hudHide: "hud-hide",
+  hudTheme: "hud-theme",
+  watcherStatus: "watcher-status",
+  statusUpdated: "status-updated",
   notice: "app-notice",
 } as const;
-
-export type { FastLayerPayload };

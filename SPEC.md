@@ -43,10 +43,10 @@ HexHelper/
 │   └── capture/                # Windows DPI感知 + DXGI 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
 ├── apps/
 │   ├── cli/                    # 开发机测试与数据同步 CLI（无需开 LOL 即可全链路验证）
-│   └── overlay/                # Tauri v2 源计划横向战术 HUD 悬浮窗（顶部光刃收起/三色主题）+ 5秒红框校准 + 5协议设置
+│   └── overlay/                # Tauri v2 源计划双窗口应用：主控台（780×622 + 系统托盘 + 单实例）+ 局内永久穿透 HUD（1080×114）
 ├── scripts/
 │   ├── generate-icons.mjs      # 生成 Tauri 应用图标资源
-│   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（排除 config.local.json）
+│   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（内置 det+rec OCR 与初始胜率库种子，严禁包含 config.local.json）
 ├── fixtures/                   # 开发机离线回放样本（多分辨率截图 + allgamedata.json）
 └── data/                       # 运行时便携数据目录（与 exe 同级）
 ```
@@ -66,7 +66,7 @@ HexHelper/
    - 从 CommunityDragon 拉取 `zh_cn/v1/cherry-augments.json`、`game/zh_cn/data/menu/en_us/lol.stringtable.json`、`game/maps/modespecificdata/kiwi.bin.json`（及 `cdragon/arena/zh_cn.json` 回退），按官方 `augment_id` 对齐中文效果原文并解析 `DataValues` / 常量计算公式替换 `@Key@` 动态数值，清洗 HTML 与占位符标签；
    - 拉取 `zh_cn/v1/items.json` 保存 `items`（装备 ID → 中文名）与 `item_icons`（装备 ID → CDragon 图标相对路径），并为 `augments` 记录 `icon_path`（优先 `augmentLargeIconPath`），供悬浮窗按需缓存在本地 `data/cache/assets/`；
    - 合并后原子写入本地缓存 `data/cache/knowledge_bundle.json`。
-3. **容错**：网络拉取失败时保留旧缓存不覆盖，且打印清晰错误上下文。
+3. **自动静默更新与容错**：应用启动后及每 6 小时后台静默请求轻量 `latest.json`（~200B），仅当远端版本变化时才增量拉取完整胜率库并原子替换；网络失败时保留旧缓存不覆盖，且便携包自带初始 `knowledge_bundle.json` 种子确保开箱即用。
 
 ### 3.2 极速层评分引擎（`crates/core/src/ranker.rs`）
 禁止使用裸胜率排序，必须使用 **Wilson 95% 置信下界**（$z = 1.96$）：
@@ -137,7 +137,8 @@ HexHelper/
   3. `anthropic`（Anthropic Messages API `/v1/messages`，支持自定义 `base_url`）
   4. `gemini`（Google Gemini 原生协议，支持自定义 `base_url`）
   5. `ollama`（本地/局域网无鉴权 Ollama；当 `api_key` 非空时自动附加 `Authorization: Bearer`，原生兼容 Ollama Cloud）
-- **实现策略**：优先通过 `genai` crate + `ServiceTargetResolver` 统一调度 `openai_chat` / `anthropic` / `gemini` / `ollama`（并为 `ollama` 非空 `api_key` 显式注入 Bearer 请求头）；对于 `openai_responses` 提供轻量 `reqwest` 适配器，对外统一暴露 `LlmAdvisor` trait。每个 profile 支持可选 `max_tokens`（默认 `2048`，避免思考模型耗尽输出预算）与 `reasoning_effort`（`none` / `low` / `medium` / `high`）。
+- **实现策略**：优先通过 `genai` crate + `ServiceTargetResolver` 统一调度 `openai_chat` / `anthropic` / `gemini` / `ollama`（并为 `ollama` 非空 `api_key` 显式注入 Bearer 请求头）；对于 `openai_responses` 提供轻量 `reqwest` 适配器，对外统一暴露 `LlmAdvisor` trait。每个 profile 支持可选 `max_tokens`（默认 `2048`，避免思考模型耗尽输出预算）与 `reasoning_effort`（`none` / `low` / `medium` / `high` / `xhigh` / `max`，缺省不传）。桌面端同时提供 5 协议 `/models` 远端模型列表拉取（`models_api.rs`）与可搜索下拉框。
+- **零密钥 / 超时静默降级**：未填写 API Key、关闭 AI 建议或模型超时时，前端无缝展示本地大数据统计摘要（`build_local_summary`），不弹报错打断选卡。
 
 #### 防幻觉输入与极简 JSON 输出
 - 输入只传结构化上下文（控制 <= 900 tokens）：当前英雄基础信息与三件套、已选海克斯精确原文、3 张候选卡精确原文 + Wilson 胜率/场次/警告标记、敌方 5 英雄列表（若有）。
@@ -159,7 +160,8 @@ HexHelper/
   - `y = H / 2.0 + dy_norm * H`
   - `w = w_norm * H`, `h = h_norm * H`
 - 支持按分辨率保存覆盖配置 `data/layout_{W}x{H}.json`，缺失时回退默认比例。
-- **外部截屏与本地 OCR**：外部窗口截屏采用 `xcap`（Windows Graphics Capture）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载轻量 PP-OCRv4 中文识别模型（通过 `hex-cli download-ocr` 幂等下载到被忽略的 `data/models/ocr/`），针对 3 个裁剪标题槽逐槽识别，无需检测模型。
+- **外部截屏与零校准本地 `det + rec` OCR**：外部窗口截屏采用 `xcap`（Windows Graphics Capture）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位三张海克斯卡标题并按分辨率自学习缓存 `data/layout_{W}x{H}.json`，彻底无需用户手工画红框校准。
+- **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、画面中心缩略图变化门控、选满 4 个海克斯后自动休眠，以及选卡框消失瞬间的只读鼠标坐标推断已选海克斯。
 - **模糊匹配**：OCR 输出字符串去除空白/标点后，通过编辑距离与包含度匹配 `knowledge_bundle.json` 中候选集合，输出置信度。
 - **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 基于 Trait 抽象，支持通过 `hex-cli replay` 从 `fixtures/` 加载本地 PNG + `allgamedata_sample.json`，开发机不开 LOL 即可端到端调试与测试。
 
@@ -184,7 +186,11 @@ HexHelper/
 ### M3：Tauri v2 绿色便携悬浮窗 + 5 秒红框校准
 - **范围**：`apps/overlay`、`scripts/`（及 `crates/core` 热键/建议请求复用、`crates/capture` OCR 下载抽取）
 - **验收标准**：
-  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键（默认 `F8` 识卡 / `F9` 穿透 / `F10` 收起或展开为屏幕顶部光刃胶囊）；采用源计划横向三列战术 HUD（默认源计划·暗蚀，支持暗蚀/炙焰/寒锋三色一键切换），严格按左/中/右槽位对齐游戏三张卡、单主角发光高亮内嵌 AI 建议条，并按需缓存英雄头像、海克斯徽章与核心三件套真实图标。
-  2. 内置离线回放演练与红框校准模式，可拖动/缩放 3 个红框、即时试跑 OCR 并保存到 `data/layout_{W}x{H}.json`。
-  3. 支持界面切换 5 种模型协议与填入 `base_url / api_key / model / max_tokens / reasoning_effort`，提供连通测试、一键同步数据与下载 OCR 模型；配置按 `config.local.json > config.json > config.example.json` 读取且绝不修改 `config.example.json`。
-  4. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。
+  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键，完成首批 Tauri v2 悬浮窗、5 协议设置页与绿色便携打包闭环。
+  2. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。
+
+### M4（HexHelper 2.0）：双窗口架构 + 零校准自动守望 + 源计划机甲主控台
+- **双窗口 + 系统托盘 + 单实例**：拆分为独立的 `main` 桌面主控台（`780×622` 无边框自定义标题栏，点 × 缩进系统托盘，Named Mutex 防双开）与 `hud` 局内悬浮条（永久 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`，永不抢焦点、取消 `F9` 穿透热键，仅保留手动强刷识卡与紧急显隐 2 个兜底热键）。
+- **窗口 A（`1080×114` 局内全息顶条）**：1080p 基准定位 `(420, 70)`，底边 `184px` 避开游戏三张海克斯卡顶边与顶部倒计时，按 `s = clientH / 1080` 等比缩放适配 1080p / 2K / 21:9 / 4K 与 Windows DPI；保留 45° 银边切角、`HERO PICK` 星爆激光束、单主角 `S · 首推` 与底栏单行 AI/大数据结论。
+- **窗口 B（`780×622` 源计划机甲主控台）**：移除红框校准页、离线回放页、已选海克斯编辑器、OCR 下载按钮与 AI 高级滑块/多方案标签；内嵌三套官方源计划原画（**源计划：净化** 薇恩霓虹紫 / **源计划：林** 易橙红 / **源计划：联合** 艾希冰青蓝），支持 `appearance: base-select` 暗黑原生下拉、原生协议名与纯 `reasoning_effort` 参数值，以及按「协议 → 地址 → 密钥 → 模型下拉」流程排列的 5 协议 `/models` 拉取与过滤。
+- **验收标准**：`pnpm --dir apps/overlay build`、`cargo test --workspace`（74/74 通过）、Release 构建与 `scripts/package-portable.ps1`（预置 `det+rec+dict` 与初始 `knowledge_bundle.json`，不含 `config.local.json`）全部通过。

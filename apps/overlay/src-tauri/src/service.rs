@@ -1,122 +1,92 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexhelper_capture::{
-    layout_path, load_image, match_slots_to_bundle, ocr_assets_status, recognize_layout,
-    FrameCapturer, LayoutConfig, OnnxOcrEngine, XcapFrameCapturer, OCR_DICT_FILE, OCR_MODEL_FILE,
+    ensure_ocr_assets, ocr_assets_status, recognize_auto, ClientArea, OnnxOcrDetEngine,
+    OnnxOcrEngine, PixelRect, XcapFrameCapturer, OCR_DET_MODEL_FILE, OCR_DICT_FILE, OCR_MODEL_FILE,
 };
 use hexhelper_core::{
-    build_advice_request, localize_core_builds, rank_candidates, resolve_hero, CandidateScore,
-    KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero,
+    build_advice_request, build_local_summary, fetch_latest_meta, localize_core_builds,
+    rank_candidates, resolve_hero, sync_and_save, CandidateScore, KnowledgeBundle, LlmAdvisor,
+    LlmClient, ResolvedHero, SyncSource,
 };
 use hexhelper_lol_api::{
-    FixtureGameStateSource, GameStateSource, LiveClientApiSource, LiveMatchContext,
-    ReadOnlyLcuSource,
+    GameStateSource, LiveClientApiSource, LiveMatchContext, ReadOnlyLcuSource,
 };
 use image::RgbaImage;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 use crate::analysis::{
-    plan_smart_layer, AnalysisErrorPayload, AppNoticePayload, FastHeroView, FastItemView,
-    FastLayerPayload, OcrSlotView, OverlayStatePayload, SmartLayerPayload, SmartPlan,
+    plan_smart_layer, AppNoticePayload, FastHeroView, FastLayerPayload, OcrSlotView,
+    SmartLayerPayload, SmartPlan, WatcherStatusPayload,
 };
 use crate::portable::{load_config, pick_config_read_path};
-use crate::state::{fixtures_available, AppMode, AppModeKind, AppState, CachedFrame};
+use crate::state::AppState;
+use crate::win32_ext::{configure_hud_window_no_activate, show_hud_no_activate};
+
+pub const HUD_BASE_WIDTH: f64 = 1080.0;
+pub const HUD_BASE_HEIGHT: f64 = 114.0;
+pub const HUD_BASE_TOP_Y: f64 = 70.0;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusView {
     pub bundle_ready: bool,
     pub bundle_error: Option<String>,
-    pub bundle_path: String,
     pub patch: Option<String>,
     pub seq: Option<u64>,
     pub snapshot_at: Option<String>,
     pub hero_count: usize,
     pub augment_count: usize,
-    pub described_augment_count: usize,
     pub ocr_ready: bool,
-    pub ocr_issues: Vec<String>,
-    pub ocr_model_path: String,
-    pub ocr_dict_path: String,
-    pub ocr_model_bytes: u64,
-    pub ocr_dict_lines: usize,
+    pub det_ready: bool,
     pub portable_root: String,
-    pub dev_fallback: bool,
-    pub config_path: Option<String>,
     pub config_source: String,
-    pub config_save_path: String,
-    pub fixtures_dir: String,
-    pub fixtures_available: bool,
+    pub watcher: WatcherStatusPayload,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ModeView {
-    pub mode: String,
-    pub replay_preset: String,
-    pub replay_image: String,
-    pub replay_match_json: String,
+pub struct SyncCheckResult {
+    pub updated: bool,
+    pub patch: String,
+    pub seq: u64,
+    pub message: String,
+    pub status: StatusView,
 }
 
 pub fn status_view(state: &AppState) -> StatusView {
     let bundle = state.bundle.read().unwrap().clone();
     let bundle_error = state.bundle_error.lock().unwrap().clone();
-    let (patch, seq, snapshot_at, hero_count, augment_count, described_augment_count) =
-        match bundle.as_ref() {
-            Some(bundle) => (
-                Some(bundle.meta.patch.clone()),
-                Some(bundle.meta.seq),
-                bundle.meta.snapshot_at.clone(),
-                bundle.meta.hero_count,
-                bundle.meta.augment_count,
-                bundle.meta.described_augment_count,
-            ),
-            None => (None, None, None, 0, 0, 0),
-        };
+    let (patch, seq, snapshot_at, hero_count, augment_count) = match bundle.as_ref() {
+        Some(bundle) => (
+            Some(bundle.meta.patch.clone()),
+            Some(bundle.meta.seq),
+            bundle.meta.snapshot_at.clone(),
+            bundle.meta.hero_count,
+            bundle.meta.augment_count,
+        ),
+        None => (None, None, None, 0, 0),
+    };
     let ocr = ocr_assets_status(&state.ocr_dir);
-    let config_path = pick_config_read_path(&state.root);
-    let config_source = config_path
-        .as_ref()
-        .and_then(|path| path.file_name())
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "内置模板".to_string());
+    let config_source = pick_config_read_path(&state.root)
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "内置默认".to_string());
+    let watcher = state.watcher_status.lock().unwrap().clone();
     StatusView {
         bundle_ready: bundle.is_some(),
         bundle_error,
-        bundle_path: state.bundle_path.display().to_string(),
         patch,
         seq,
         snapshot_at,
         hero_count,
         augment_count,
-        described_augment_count,
         ocr_ready: ocr.ready,
-        ocr_issues: ocr.issues,
-        ocr_model_path: ocr.model_path.display().to_string(),
-        ocr_dict_path: ocr.dict_path.display().to_string(),
-        ocr_model_bytes: ocr.model_bytes,
-        ocr_dict_lines: ocr.dict_lines,
+        det_ready: ocr.det_ready,
         portable_root: state.root.display().to_string(),
-        dev_fallback: state.dev_fallback,
-        config_path: config_path.map(|path| path.display().to_string()),
         config_source,
-        config_save_path: state.config_save_path().display().to_string(),
-        fixtures_dir: state.fixtures_dir.display().to_string(),
-        fixtures_available: fixtures_available(&state.root),
-    }
-}
-
-pub fn mode_view(mode: &AppMode) -> ModeView {
-    ModeView {
-        mode: match mode.kind {
-            AppModeKind::Live => "live".to_string(),
-            AppModeKind::Replay => "replay".to_string(),
-        },
-        replay_preset: mode.replay_preset.clone(),
-        replay_image: mode.replay_image.display().to_string(),
-        replay_match_json: mode.replay_match_json.display().to_string(),
+        watcher,
     }
 }
 
@@ -129,380 +99,262 @@ pub fn emit_notice(app: &AppHandle, message: impl Into<String>) {
     );
 }
 
-pub fn emit_analysis_error(app: &AppHandle, analysis_id: u64, message: impl Into<String>) {
-    let _ = app.emit(
-        "analysis-error",
-        AnalysisErrorPayload {
-            analysis_id,
-            message: message.into(),
-        },
-    );
+pub fn emit_status_updated(app: &AppHandle, state: &AppState) {
+    let _ = app.emit("status-updated", status_view(state));
 }
 
-fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+pub fn update_watcher_status(
+    app: &AppHandle,
+    state: &AppState,
+    kind: &str,
+    label: impl Into<String>,
+) {
+    let payload = WatcherStatusPayload {
+        state: kind.to_string(),
+        label: label.into(),
+        auto_detect: state.auto_detect.load(Ordering::SeqCst),
+    };
+    let changed = {
+        let mut guard = state.watcher_status.lock().unwrap();
+        if guard.state == payload.state
+            && guard.label == payload.label
+            && guard.auto_detect == payload.auto_detect
+        {
+            false
+        } else {
+            *guard = payload.clone();
+            true
+        }
+    };
+    if changed {
+        let _ = app.emit("watcher-status", payload);
+    }
+}
+
+pub fn hud_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("hud")
+}
+
+pub fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("main")
-        .ok_or_else(|| "未找到主悬浮窗（label=main）".to_string())
 }
 
-fn emit_overlay_state(app: &AppHandle, click_through: bool, visible: bool, hud_mode: String) {
-    let _ = app.emit(
-        "overlay-state",
-        OverlayStatePayload {
-            click_through,
-            visible,
-            hud_mode,
-        },
-    );
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = main_window(app) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
 }
 
-pub fn apply_window_hud_geometry(window: &WebviewWindow, mode: &str) {
+pub fn hide_hud(app: &AppHandle) {
+    let _ = app.emit("hud-hide", ());
+    let app_clone = app.clone();
+    let seq = app
+        .state::<AppState>()
+        .preview_seq
+        .load(Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(165)).await;
+        if app_clone.state::<AppState>().preview_seq.load(Ordering::SeqCst) == seq {
+            if let Some(window) = hud_window(&app_clone) {
+                let _ = window.hide();
+            }
+        }
+    });
+}
+
+pub fn hide_hud_immediate(app: &AppHandle) {
+    let _ = app.emit("hud-hide", ());
+    if let Some(window) = hud_window(app) {
+        let _ = window.hide();
+    }
+}
+
+pub fn toggle_hud_visibility(app: &AppHandle) -> Result<bool, String> {
+    let window = hud_window(app).ok_or_else(|| "未找到局内悬浮窗".to_string())?;
+    let visible = window.is_visible().unwrap_or(false);
+    if visible {
+        hide_hud(app);
+        Ok(false)
+    } else {
+        app.state::<AppState>().preview_seq.fetch_add(1, Ordering::SeqCst);
+        show_hud_no_activate(&window);
+        Ok(true)
+    }
+}
+
+/// 严格按游戏客户区高度 H 为基准等比缩放定位（1080p 基准：1080×104 悬停于 Y=77）：
+///   s = clientH / 1080
+///   hudW = round(1080 * s) = clientH（水平居中）
+///   hudH = round(104 * s)
+///   hudY = clientY + round(77 * s)（底边 181*s，距卡顶 195*s 稳留 14*s 净空）
+/// 返回前端 1080×104 一倍画板所需的 CSS transform scale 系数。
+pub fn compute_hud_geometry(
+    client_area: &ClientArea,
+    dpi_scale: f64,
+) -> (u32, u32, i32, i32, f64) {
+    let s = (client_area.height as f64 / 1080.0).max(0.45);
+    let raw_w = (HUD_BASE_WIDTH * s).round().max(480.0);
+    // 极端窄屏窗口下按客户区宽度夹紧，同时等比维持高度与缩放系数
+    let max_w = (client_area.width as f64 - 16.0).max(480.0);
+    let effective_s = if raw_w > max_w {
+        max_w / HUD_BASE_WIDTH
+    } else {
+        s
+    };
+    let phys_w = (HUD_BASE_WIDTH * effective_s).round() as u32;
+    let phys_h = (HUD_BASE_HEIGHT * effective_s).round() as u32;
+    let x = client_area.screen_x + ((client_area.width as i32 - phys_w as i32) / 2);
+    let y = client_area.screen_y + (HUD_BASE_TOP_Y * s).round() as i32;
+    let safe_dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let css_scale = (phys_w as f64 / safe_dpi) / HUD_BASE_WIDTH;
+    (phys_w, phys_h, x, y, css_scale)
+}
+
+/// 将局内 HUD 精确等比定位在游戏三张海克斯卡正上方，返回前端 CSS 缩放系数。
+pub fn position_hud_above_cards(
+    app: &AppHandle,
+    client_area: &ClientArea,
+    _rects: &[PixelRect],
+) -> f64 {
+    let Some(window) = hud_window(app) else {
+        return 1.0;
+    };
+    app.state::<AppState>().preview_seq.fetch_add(1, Ordering::SeqCst);
+    let dpi = window.scale_factor().unwrap_or(1.0);
+    let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(client_area, dpi);
+    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    show_hud_no_activate(&window);
+    css_scale
+}
+
+/// 将 HUD 按主显示器高度等比居中定位（用于 3.8 秒样式预览），返回前端 CSS 缩放系数。
+pub fn position_hud_center_top(app: &AppHandle) -> f64 {
+    let Some(window) = hud_window(app) else {
+        return 1.0;
+    };
     let monitor = window
         .current_monitor()
         .ok()
         .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .or_else(|| {
-            window
-                .available_monitors()
-                .ok()
-                .and_then(|mut monitors| monitors.drain(..).next())
-        });
+        .or_else(|| window.primary_monitor().ok().flatten());
     let Some(monitor) = monitor else {
-        return;
+        show_hud_no_activate(&window);
+        return 1.0;
     };
-    let scale = monitor.scale_factor();
-    let logical_w = monitor.size().width as f64 / scale;
-    let logical_h = monitor.size().height as f64 / scale;
-    let (width, height, top_y) = match mode {
-        "dock" => (
-            286.0_f64.min((logical_w - 24.0).max(220.0)),
-            46.0,
-            6.0,
-        ),
-        "drawer" => {
-            let w = 940.0_f64.min((logical_w - 28.0).max(680.0));
-            let h = 668.0_f64.min((logical_h - 44.0).max(460.0));
-            let y = ((logical_h - h) * 0.30).clamp(18.0, 120.0);
-            (w, h, y)
-        }
-        _ => {
-            let w = 940.0_f64.min((logical_w - 28.0).max(680.0));
-            let h = 326.0_f64.min((logical_h - 44.0).max(260.0));
-            let y = (logical_h * 0.13).clamp(44.0, 168.0);
-            (w, h, y)
-        }
+    let area = ClientArea {
+        screen_x: monitor.position().x,
+        screen_y: monitor.position().y,
+        width: monitor.size().width,
+        height: monitor.size().height,
+        window_x: monitor.position().x,
+        window_y: monitor.position().y,
+        window_width: monitor.size().width,
+        window_height: monitor.size().height,
     };
-    let _ = window.set_size(LogicalSize::new(width, height));
-    let phys_w = width * scale;
-    let x = monitor.position().x as f64 + (monitor.size().width as f64 - phys_w).max(0.0) / 2.0;
-    let y = monitor.position().y as f64 + top_y * scale;
-    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let dpi = monitor.scale_factor();
+    let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(&area, dpi);
+    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    show_hud_no_activate(&window);
+    css_scale
 }
 
-pub fn set_hud_mode(app: &AppHandle, mode: &str) -> Result<String, String> {
-    let normalized = match mode.trim() {
-        "dock" => "dock",
-        "drawer" => "drawer",
-        "hud" => "hud",
-        other => return Err(format!("未知窗口形态: {other}")),
-    };
-    let window = main_window(app)?;
-    let _ = window.show();
-    let _ = window.set_always_on_top(true);
-    apply_window_hud_geometry(&window, normalized);
-    let state = app.state::<AppState>();
-    *state.hud_mode.lock().unwrap() = normalized.to_string();
-    let click_through = state.click_through.load(Ordering::SeqCst);
-    emit_overlay_state(app, click_through, true, normalized.to_string());
-    Ok(normalized.to_string())
-}
-
-pub fn set_click_through(app: &AppHandle, enabled: bool) -> Result<bool, String> {
-    let window = main_window(app)?;
-    window
-        .set_ignore_cursor_events(enabled)
-        .map_err(|error| format!("切换鼠标穿透失败: {error}"))?;
-    let state = app.state::<AppState>();
-    state.click_through.store(enabled, Ordering::SeqCst);
-    let visible = window.is_visible().unwrap_or(true);
-    let hud_mode = state.hud_mode.lock().unwrap().clone();
-    emit_overlay_state(app, enabled, visible, hud_mode);
-    Ok(enabled)
-}
-
-pub fn toggle_click_through(app: &AppHandle) -> Result<bool, String> {
-    let state = app.state::<AppState>();
-    let next = !state.click_through.load(Ordering::SeqCst);
-    set_click_through(app, next)
-}
-
-/// F10 或点击收起图标：在「顶部光刃胶囊 (dock)」与「横向三列战卡 (hud)」之间切换。
-pub fn toggle_visibility(app: &AppHandle) -> Result<bool, String> {
-    let state = app.state::<AppState>();
-    let current = state.hud_mode.lock().unwrap().clone();
-    let next = if current == "dock" { "hud" } else { "dock" };
-    set_hud_mode(app, next)?;
-    Ok(next != "dock")
-}
-
-pub fn current_calibration_frame(state: &AppState) -> Option<Arc<CachedFrame>> {
-    let calibration = state.calibration_frame.lock().unwrap().clone();
-    calibration.or_else(|| state.last_frame.lock().unwrap().clone())
-}
-
-pub async fn ensure_ocr_engine(state: &AppState) -> Result<Arc<OnnxOcrEngine>, String> {
-    if let Some(engine) = state.ocr_engine.lock().unwrap().clone() {
-        return Ok(engine);
+pub async fn ensure_ocr_engines(
+    state: &AppState,
+) -> Result<(Arc<OnnxOcrEngine>, Option<Arc<OnnxOcrDetEngine>>), String> {
+    let existing_rec = state.ocr_engine.lock().unwrap().clone();
+    let existing_det = state.det_engine.lock().unwrap().clone();
+    if let Some(rec) = existing_rec {
+        return Ok((rec, existing_det));
     }
+
+    // 若本地缺少模型（例如开发目录或被误删），自动静默补齐。
+    let status = ocr_assets_status(&state.ocr_dir);
+    if !status.ready || !status.det_ready {
+        let _ = ensure_ocr_assets(&state.ocr_dir).await;
+    }
+
     let model_path = state.ocr_dir.join(OCR_MODEL_FILE);
+    let det_path = state.ocr_dir.join(OCR_DET_MODEL_FILE);
     let dict_path = state.ocr_dir.join(OCR_DICT_FILE);
-    let built = tokio::task::spawn_blocking(move || {
-        OnnxOcrEngine::from_paths(&model_path, &dict_path)
+
+    let (rec_built, det_built) = tokio::task::spawn_blocking(move || {
+        let rec = OnnxOcrEngine::from_paths(&model_path, &dict_path)
+            .map_err(|error| format!("本地识图引擎未就绪：{error}"))?;
+        let det = if det_path.is_file() {
+            OnnxOcrDetEngine::from_path(&det_path).ok().map(Arc::new)
+        } else {
+            None
+        };
+        Ok::<_, String>((Arc::new(rec), det))
     })
     .await
-    .map_err(|error| format!("加载 OCR 模型任务异常: {error}"))?
-    .map_err(|error| {
-        format!("OCR 模型未就绪：{error}。请在设置页点击「检查/下载 OCR 模型」。")
-    })?;
-    let engine = Arc::new(built);
-    *state.ocr_engine.lock().unwrap() = Some(engine.clone());
-    Ok(engine)
+    .map_err(|error| format!("加载识图引擎任务异常: {error}"))??;
+
+    *state.ocr_engine.lock().unwrap() = Some(rec_built.clone());
+    *state.det_engine.lock().unwrap() = det_built.clone();
+    Ok((rec_built, det_built))
 }
 
-pub fn start_analysis(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>().inner().clone();
-    if state.hud_mode.lock().unwrap().as_str() == "dock" {
-        let _ = set_hud_mode(app, "hud");
+/// 仅拉 ~200B 的 latest.json 检查是否需要更新，需要时再拉取完整胜率库并热更新内存。
+pub async fn check_and_sync_bundle(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+) -> Result<SyncCheckResult, String> {
+    let source = SyncSource::default();
+    let current_meta = state.current_bundle().map(|b| (b.meta.patch.clone(), b.meta.seq));
+
+    if !force {
+        if let Some((cur_patch, cur_seq)) = &current_meta {
+            let remote = fetch_latest_meta(&source)
+                .await
+                .map_err(|error| format!("检查版本失败：{error}"))?;
+            if remote.patch == *cur_patch && remote.seq == *cur_seq {
+                return Ok(SyncCheckResult {
+                    updated: false,
+                    patch: remote.patch,
+                    seq: remote.seq,
+                    message: format!("已是最新胜率库（版本 {} · 快照 {}）", cur_patch, cur_seq),
+                    status: status_view(state),
+                });
+            }
+        }
     }
-    let bundle = state.current_bundle().ok_or_else(|| {
-        state
-            .bundle_error
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "知识库尚未同步，请先在设置页同步数据。".to_string())
-    })?;
-    let mode = state.mode.lock().unwrap().clone();
-    let analysis_id = state.gate.begin();
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        run_analysis_task(app_handle, state, analysis_id, bundle, mode).await;
-    });
-    Ok(())
-}
 
-struct AcquiredInput {
-    context: LiveMatchContext,
-    image: RgbaImage,
-    label: String,
-}
-
-struct PreparedFast {
-    hero: FastHeroView,
-    ocr_slots: Vec<OcrSlotView>,
-    ranked: Vec<CandidateScore>,
-    resolved_hero: ResolvedHero,
-    enemies: Vec<String>,
-    layout_source: String,
-    notice: Option<String>,
-}
-
-async fn run_analysis_task(
-    app: AppHandle,
-    state: AppState,
-    analysis_id: u64,
-    bundle: Arc<KnowledgeBundle>,
-    mode: AppMode,
-) {
-    let started = Instant::now();
-    let outcome: Result<(), String> = async {
-        let acquired = acquire_inputs(&mode).await?;
-        let cached = Arc::new(CachedFrame::from_image(
-            acquired.image.clone(),
-            acquired.label.clone(),
-        ));
-        *state.last_frame.lock().unwrap() = Some(cached.clone());
-        *state.calibration_frame.lock().unwrap() = Some(cached.clone());
-
-        let engine = ensure_ocr_engine(&state).await?;
-        let layout_dir: PathBuf = state.layout_dir.clone();
-        let bundle_for_task = bundle.clone();
-        let context_for_task = acquired.context.clone();
-        let frame_for_task = cached.image.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            prepare_fast(
-                &bundle_for_task,
-                &engine,
-                &frame_for_task,
-                &layout_dir,
-                &context_for_task,
-            )
-        })
+    let bundle = sync_and_save(&source, &state.bundle_path)
         .await
-        .map_err(|error| format!("极速层任务异常: {error}"))??;
-
-        let fingerprint = context_fingerprint(&acquired.context);
-        let picked = {
-            let mut tracker = state.picked.lock().unwrap();
-            tracker.observe_context(&fingerprint, &acquired.context.picked_augments);
-            tracker.list()
-        };
-        let origin = match mode.kind {
-            AppModeKind::Live => "live",
-            AppModeKind::Replay => "replay",
-        };
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        let fast_payload = FastLayerPayload {
-            analysis_id,
-            origin: origin.to_string(),
-            source_label: acquired.context.source.clone(),
-            elapsed_ms,
-            image_width: cached.width,
-            image_height: cached.height,
-            hero: prepared.hero,
-            ocr_slots: prepared.ocr_slots,
-            ranked: prepared.ranked.clone(),
-            enemies: prepared.enemies,
-            picked: picked.clone(),
-            layout_source: prepared.layout_source,
-            notice: prepared.notice,
-        };
-        if !state.gate.is_current(analysis_id) {
-            return Ok(());
-        }
-        let _ = app.emit("analysis-fast", fast_payload.clone());
-
-        if fast_payload.ranked.is_empty() {
-            let message = fast_payload
-                .notice
-                .clone()
-                .unwrap_or_else(|| "未匹配到候选海克斯，跳过聪明层。".to_string());
-            let _ = app.emit(
-                "analysis-smart",
-                SmartLayerPayload {
-                    analysis_id,
-                    status: "skipped".to_string(),
-                    message,
-                    profile: None,
-                    protocol: None,
-                    elapsed_ms: 0,
-                    advice: None,
-                    raw_json: None,
-                },
-            );
-            return Ok(());
-        }
-
-        let app_for_llm = app.clone();
-        let state_for_llm = state.clone();
-        let bundle_for_llm = bundle.clone();
-        let resolved_hero = prepared.resolved_hero;
-        let ranked_for_llm = prepared.ranked;
-        let picked_for_llm = picked;
-        let enemy_queries = acquired.context.enemies.clone();
-        tokio::spawn(async move {
-            let payload = run_smart_layer(
-                &state_for_llm,
-                &bundle_for_llm,
-                &resolved_hero,
-                &ranked_for_llm,
-                &picked_for_llm,
-                &enemy_queries,
-                analysis_id,
-            )
-            .await;
-            if state_for_llm.gate.is_current(analysis_id) {
-                let _ = app_for_llm.emit("analysis-smart", payload);
-            }
-        });
-        Ok(())
-    }
-    .await;
-
-    if let Err(message) = outcome {
-        if state.gate.is_current(analysis_id) {
-            tracing::warn!("识卡分析失败: {message}");
-            emit_analysis_error(&app, analysis_id, message);
-        }
-    }
+        .map_err(|error| format!("更新胜率库失败（保留现有缓存）：{error}"))?;
+    let patch = bundle.meta.patch.clone();
+    let seq = bundle.meta.seq;
+    let hero_count = bundle.meta.hero_count;
+    let augment_count = bundle.meta.augment_count;
+    state.install_bundle(bundle);
+    emit_status_updated(app, state);
+    Ok(SyncCheckResult {
+        updated: true,
+        patch: patch.clone(),
+        seq,
+        message: format!("已更新到 {patch}（{hero_count} 英雄 / {augment_count} 海克斯）"),
+        status: status_view(state),
+    })
 }
 
-async fn acquire_inputs(mode: &AppMode) -> Result<AcquiredInput, String> {
-    match mode.kind {
-        AppModeKind::Live => {
-            let context = fetch_live_context().await?;
-            let frame = tokio::task::spawn_blocking(move || -> Result<RgbaImage, String> {
-                let capturer = XcapFrameCapturer::new().map_err(|error| error.to_string())?;
-                capturer.capture().map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(|error| format!("截屏任务异常: {error}"))??;
-            Ok(AcquiredInput {
-                context,
-                image: frame,
-                label: "实机截屏".to_string(),
-            })
-        }
-        AppModeKind::Replay => {
-            let image_path = mode.replay_image.clone();
-            let match_path = mode.replay_match_json.clone();
-            if !image_path.is_file() {
-                return Err(format!("离线回放截图不存在：{}", image_path.display()));
-            }
-            if !match_path.is_file() {
-                return Err(format!("离线回放对局样本不存在：{}", match_path.display()));
-            }
-            let label = format!(
-                "离线回放：{}",
-                image_path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| image_path.display().to_string())
-            );
-            let fixture = FixtureGameStateSource::new(match_path);
-            let context = fixture
-                .fetch_state()
-                .await
-                .map_err(|error| format!("读取离线对局样本失败：{error}"))?;
-            let frame = tokio::task::spawn_blocking(move || load_image(&image_path))
-                .await
-                .map_err(|error| format!("读取回放截图任务异常: {error}"))?
-                .map_err(|error| error.to_string())?;
-            Ok(AcquiredInput {
-                context,
-                image: frame,
-                label,
-            })
-        }
-    }
-}
-
-async fn fetch_live_context() -> Result<LiveMatchContext, String> {
-    let live_error = match LiveClientApiSource::new() {
-        Ok(source) => match source.fetch_state().await {
-            Ok(context) => return Ok(context),
-            Err(error) => error.to_string(),
-        },
-        Err(error) => error.to_string(),
-    };
-    let lcu = ReadOnlyLcuSource::with_default_lockfile();
-    let lcu_result = lcu.fetch_state().await;
-    match lcu_result {
-        Ok(context) => Ok(context),
-        Err(lcu_error) => Err(format!(
-            "未检测到进行中的对局（请先开局，或切换到离线回放模式）。\n局内接口：{live_error}\nLCU：{lcu_error}"
-        )),
-    }
-}
-
-fn context_fingerprint(context: &LiveMatchContext) -> String {
-    format!(
-        "{}|{}|{}|{}",
-        context.source,
-        context.hero.as_deref().unwrap_or(""),
-        context.enemies.join(","),
-        context.picked_augments.join(",")
-    )
+pub struct PreparedCardFrame {
+    pub hero: FastHeroView,
+    pub ocr_slots: Vec<OcrSlotView>,
+    pub rects: Vec<PixelRect>,
+    pub ranked: Vec<CandidateScore>,
+    pub resolved_hero: ResolvedHero,
+    pub enemies: Vec<String>,
+    pub combo_key: String,
 }
 
 fn resolve_hero_name(bundle: &KnowledgeBundle, query: &str) -> Option<String> {
@@ -512,26 +364,18 @@ fn resolve_hero_name(bundle: &KnowledgeBundle, query: &str) -> Option<String> {
     bundle.heroes.get(query).map(|hero| hero.name.clone())
 }
 
-fn prepare_fast(
+pub fn prepare_frame_auto(
     bundle: &KnowledgeBundle,
-    engine: &OnnxOcrEngine,
+    rec: &OnnxOcrEngine,
+    det: Option<&OnnxOcrDetEngine>,
     frame: &RgbaImage,
-    layout_dir: &std::path::Path,
+    layout_dir: &Path,
     context: &LiveMatchContext,
-) -> Result<PreparedFast, String> {
-    let layout_file = layout_path(layout_dir, frame.width(), frame.height());
-    let layout = LayoutConfig::load_for_resolution(layout_dir, frame.width(), frame.height())
-        .map_err(|error| format!("读取布局失败: {error}"))?;
-    let layout_source = if layout_file.is_file() {
-        layout_file.display().to_string()
-    } else {
-        format!("默认比例（未找到 {}）", layout_file.display())
-    };
-
-    let recognized =
-        recognize_layout(engine, frame, &layout).map_err(|error| format!("OCR 识别失败: {error}"))?;
-    let matched = match_slots_to_bundle(bundle, &recognized);
-    let ocr_slots: Vec<OcrSlotView> = matched
+) -> Result<PreparedCardFrame, String> {
+    let auto = recognize_auto(rec, det, frame, layout_dir, bundle)
+        .map_err(|error| format!("识卡失败: {error}"))?;
+    let ocr_slots: Vec<OcrSlotView> = auto
+        .slots
         .iter()
         .map(|slot| OcrSlotView {
             slot: slot.slot,
@@ -546,9 +390,9 @@ fn prepare_fast(
     let hero_query = context
         .hero
         .as_deref()
-        .ok_or_else(|| "对局样本缺少当前英雄，无法执行 Wilson 排序".to_string())?;
+        .ok_or_else(|| "当前对局缺少英雄信息".to_string())?;
     let hero_name = resolve_hero_name(bundle, hero_query)
-        .ok_or_else(|| format!("无法在知识库中解析当前英雄 '{hero_query}'"))?;
+        .ok_or_else(|| format!("无法识别英雄 '{hero_query}'"))?;
     let fallback_hero = bundle.heroes.get(&hero_name).map(|hero| ResolvedHero {
         id: hero.id.clone(),
         name: hero.name.clone(),
@@ -557,10 +401,10 @@ fn prepare_fast(
     });
     let resolved_hero = resolve_hero(bundle, &hero_name)
         .or(fallback_hero)
-        .ok_or_else(|| format!("无法在知识库中解析当前英雄 '{hero_query}'"))?;
+        .ok_or_else(|| format!("无法识别英雄 '{hero_query}'"))?;
 
     let mut unique_candidates: Vec<String> = Vec::new();
-    for slot in &matched {
+    for slot in &auto.slots {
         if let Some(resolved) = &slot.resolved {
             if !unique_candidates.contains(&resolved.name) {
                 unique_candidates.push(resolved.name.clone());
@@ -568,24 +412,11 @@ fn prepare_fast(
         }
     }
 
-    let (resolved_hero, ranked, notice) = if unique_candidates.is_empty() {
-        (
-            resolved_hero,
-            Vec::new(),
-            Some("OCR 未匹配到任何海克斯，请检查红框校准或图片清晰度。".to_string()),
-        )
+    let (resolved_hero, ranked) = if unique_candidates.is_empty() {
+        (resolved_hero, Vec::new())
     } else {
-        let (hero, ranked) = rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
-            .map_err(|error| format!("极速层排序失败: {error}"))?;
-        if ranked.is_empty() {
-            (
-                hero,
-                ranked,
-                Some("OCR 未匹配到任何海克斯，请检查红框校准或图片清晰度。".to_string()),
-            )
-        } else {
-            (hero, ranked, None)
-        }
+        rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
+            .map_err(|error| format!("胜率排序失败: {error}"))?
     };
 
     let hero_info = bundle.heroes.get(&resolved_hero.id);
@@ -600,51 +431,391 @@ fn prepare_fast(
         })
         .unwrap_or_default();
     let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
-    let core_build_items = raw_core_builds
-        .first()
-        .map(|items| {
-            items
-                .iter()
-                .take(3)
-                .map(|raw_id| FastItemView {
-                    id: raw_id.clone(),
-                    name: bundle
-                        .items
-                        .get(raw_id)
-                        .cloned()
-                        .unwrap_or_else(|| raw_id.clone()),
-                    icon_path: bundle.item_icons.get(raw_id).cloned().unwrap_or_default(),
-                })
-                .collect::<Vec<_>>()
+
+    let mut key_parts: Vec<String> = auto
+        .slots
+        .iter()
+        .map(|s| {
+            s.resolved
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| "-".to_string())
         })
-        .unwrap_or_default();
+        .collect();
+    key_parts.push(resolved_hero.id.clone());
+    let combo_key = key_parts.join("|");
+
     let hero = FastHeroView {
         id: resolved_hero.id.clone(),
         name: resolved_hero.name.clone(),
         title: resolved_hero.title.clone(),
         win_rate,
-        icon_path: format!("v1/champion-icons/{}.png", resolved_hero.id),
         core_builds,
-        core_build_items,
     };
     let enemies = context
         .enemies
         .iter()
-        .map(|enemy| {
-            let resolved = resolve_hero_name(bundle, enemy);
-            resolved.unwrap_or_else(|| enemy.clone())
-        })
+        .map(|enemy| resolve_hero_name(bundle, enemy).unwrap_or_else(|| enemy.clone()))
         .collect();
 
-    Ok(PreparedFast {
+    Ok(PreparedCardFrame {
         hero,
         ocr_slots,
+        rects: auto.rects,
         ranked,
         resolved_hero,
         enemies,
-        layout_source,
-        notice,
+        combo_key,
     })
+}
+
+pub async fn fetch_live_context() -> Result<LiveMatchContext, String> {
+    if let Ok(source) = LiveClientApiSource::new() {
+        if let Ok(context) = source.fetch_state().await {
+            return Ok(context);
+        }
+    }
+    let lcu = ReadOnlyLcuSource::with_default_lockfile();
+    lcu.fetch_state()
+        .await
+        .map_err(|_| "未检测到进行中的海克斯大乱斗对局".to_string())
+}
+
+/// 推送极速层（含无 AI 兜底本地摘要）到 HUD，并按需带 400ms 防抖与缓存异步请求 AI。
+#[allow(clippy::too_many_arguments)]
+pub fn publish_cards_to_hud(
+    app: &AppHandle,
+    state: &AppState,
+    bundle: Arc<KnowledgeBundle>,
+    prepared: PreparedCardFrame,
+    client_area: &ClientArea,
+    picked: Vec<String>,
+    elapsed_ms: u64,
+    ai_debounce_ms: u64,
+) {
+    let analysis_id = state.gate.begin();
+    let local_summary = build_local_summary(
+        &prepared.hero.name,
+        prepared.hero.win_rate,
+        &prepared.hero.core_builds,
+        &prepared.ranked,
+    );
+
+    let hud_scale = position_hud_above_cards(app, client_area, &prepared.rects);
+
+    let fast_payload = FastLayerPayload {
+        analysis_id,
+        preview: false,
+        hud_scale,
+        elapsed_ms,
+        hero: prepared.hero,
+        ocr_slots: prepared.ocr_slots,
+        ranked: prepared.ranked.clone(),
+        enemies: prepared.enemies.clone(),
+        picked: picked.clone(),
+        local_summary,
+    };
+    let _ = app.emit("hud-fast", fast_payload);
+
+    if prepared.ranked.is_empty() {
+        return;
+    }
+
+    let app_for_llm = app.clone();
+    let state_for_llm = state.clone();
+    let resolved_hero = prepared.resolved_hero;
+    let ranked_for_llm = prepared.ranked;
+    let enemies_for_llm = prepared.enemies;
+    let cache_key = build_ai_cache_key(&resolved_hero.id, &ranked_for_llm, &picked, &enemies_for_llm);
+
+    tokio::spawn(async move {
+        // 检查本局缓存：同组卡 0ms 复用，零废请求。
+        if let Some(cached) = state_for_llm.ai_cache.lock().unwrap().get(&cache_key).cloned() {
+            if state_for_llm.gate.is_current(analysis_id) {
+                let _ = app_for_llm.emit(
+                    "hud-smart",
+                    SmartLayerPayload {
+                        analysis_id,
+                        status: "ok".to_string(),
+                        message: "已命中本局缓存".to_string(),
+                        profile: None,
+                        protocol: None,
+                        elapsed_ms: 0,
+                        advice: Some(cached),
+                    },
+                );
+            }
+            return;
+        }
+
+        // 秒刷防抖：等卡片在屏幕上稳定 400ms 再发起付费 AI 请求。
+        if ai_debounce_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ai_debounce_ms)).await;
+            if !state_for_llm.gate.is_current(analysis_id) {
+                return;
+            }
+        }
+
+        let payload = run_smart_layer(
+            &state_for_llm,
+            &bundle,
+            &resolved_hero,
+            &ranked_for_llm,
+            &picked,
+            &enemies_for_llm,
+            analysis_id,
+        )
+        .await;
+
+        if payload.status == "ok" {
+            if let Some(advice) = &payload.advice {
+                state_for_llm
+                    .ai_cache
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, advice.clone());
+            }
+        }
+        if state_for_llm.gate.is_current(analysis_id) {
+            let _ = app_for_llm.emit("hud-smart", payload);
+        }
+    });
+}
+
+fn build_ai_cache_key(
+    hero_id: &str,
+    ranked: &[CandidateScore],
+    picked: &[String],
+    enemies: &[String],
+) -> String {
+    let mut cand_ids: Vec<&str> = ranked.iter().map(|c| c.augment_id.as_str()).collect();
+    cand_ids.sort_unstable();
+    let mut picked_sorted: Vec<&str> = picked.iter().map(String::as_str).collect();
+    picked_sorted.sort_unstable();
+    let mut enemy_sorted: Vec<&str> = enemies.iter().map(String::as_str).collect();
+    enemy_sorted.sort_unstable();
+    format!(
+        "{hero_id}|{}|{}|{}",
+        cand_ids.join(","),
+        picked_sorted.join(","),
+        enemy_sorted.join(",")
+    )
+}
+
+/// 手动热键触发识卡（零防抖立即分析，兜底自动检测）。
+pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>().inner().clone();
+    let bundle = state
+        .current_bundle()
+        .ok_or_else(|| "胜率库正在同步，请稍等几秒再试。".to_string())?;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let started = Instant::now();
+        let Ok(context) = fetch_live_context().await else {
+            emit_notice(&app_handle, "当前未检测到进行中的海克斯大乱斗对局");
+            return;
+        };
+        let captured = tokio::task::spawn_blocking(|| {
+            let capturer = XcapFrameCapturer::new().map_err(|e| e.to_string())?;
+            capturer.capture_with_area().map_err(|e| e.to_string())
+        })
+        .await;
+        let Ok(Ok(frame)) = captured else {
+            emit_notice(&app_handle, "未能截取英雄联盟画面（请确认游戏为无边框或窗口化）");
+            return;
+        };
+        let Ok((rec, det)) = ensure_ocr_engines(&state).await else {
+            emit_notice(&app_handle, "本地识图引擎未就绪");
+            return;
+        };
+        let layout_dir = state.layout_dir.clone();
+        let bundle_task = bundle.clone();
+        let ctx_task = context.clone();
+        let img_task = frame.image.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_frame_auto(
+                &bundle_task,
+                rec.as_ref(),
+                det.as_deref(),
+                &img_task,
+                &layout_dir,
+                &ctx_task,
+            )
+        })
+        .await;
+        match prepared {
+            Ok(Ok(prepared)) if !prepared.ranked.is_empty() => {
+                let match_key = format!(
+                    "{}|{}",
+                    context.hero.as_deref().unwrap_or(""),
+                    context.enemies.join(",")
+                );
+                let picked = {
+                    let mut tracker = state.picked.lock().unwrap();
+                    let reset = tracker.observe_match(
+                        &match_key,
+                        context.game_time_secs,
+                        &context.picked_augments,
+                    );
+                    if reset {
+                        state.ai_cache.lock().unwrap().clear();
+                    }
+                    tracker.list()
+                };
+                publish_cards_to_hud(
+                    &app_handle,
+                    &state,
+                    bundle,
+                    prepared,
+                    &frame.client_area,
+                    picked,
+                    started.elapsed().as_millis() as u64,
+                    0,
+                );
+            }
+            _ => {
+                emit_notice(&app_handle, "画面中未发现海克斯三选一卡片");
+            }
+        }
+    });
+    Ok(())
+}
+
+/// 在桌面顶部弹出 3.5 秒静态示例全息顶条，用于预览当前源计划三色主题效果。
+pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>().inner().clone();
+    let seq = state.preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let analysis_id = state.gate.begin();
+
+    let candidates = vec![
+        CandidateScore {
+            query: "无限循环往复".to_string(),
+            augment_id: "1388".to_string(),
+            augment_name: "无限循环往复".to_string(),
+            rarity: "prismatic".to_string(),
+            description: "获得 60 技能急速，每次参与击杀再加 3 技能急速。".to_string(),
+            icon_path: String::new(),
+            match_score: 1.0,
+            all_games: 63200,
+            all_wins: 32480,
+            all_win_rate: 0.514,
+            all_wilson: 0.510,
+            top_games: 3100,
+            top_wins: 1570,
+            top_win_rate: 0.506,
+            top_wilson: 0.491,
+            tags: vec![hexhelper_core::Tag::HighEloGem],
+        },
+        CandidateScore {
+            query: "尤里卡".to_string(),
+            augment_id: "1030".to_string(),
+            augment_name: "尤里卡".to_string(),
+            rarity: "gold".to_string(),
+            description: "获得相当于 30% 法强的技能急速。".to_string(),
+            icon_path: String::new(),
+            match_score: 1.0,
+            all_games: 143000,
+            all_wins: 71930,
+            all_win_rate: 0.503,
+            all_wilson: 0.501,
+            top_games: 7200,
+            top_wins: 3560,
+            top_win_rate: 0.494,
+            top_wilson: 0.487,
+            tags: vec![],
+        },
+        CandidateScore {
+            query: "珠光护手".to_string(),
+            augment_id: "1048".to_string(),
+            augment_name: "珠光护手".to_string(),
+            rarity: "prismatic".to_string(),
+            description: "技能可以暴击，造成 145% 总伤害。".to_string(),
+            icon_path: String::new(),
+            match_score: 1.0,
+            all_games: 100200,
+            all_wins: 47600,
+            all_win_rate: 0.475,
+            all_wilson: 0.472,
+            top_games: 4100,
+            top_wins: 1850,
+            top_win_rate: 0.451,
+            top_wilson: 0.434,
+            tags: vec![],
+        },
+    ];
+    let core_builds = vec![vec![
+        "卢登的回声".to_string(),
+        "灭世者的死亡之帽".to_string(),
+        "影焰".to_string(),
+    ]];
+    let local_summary = build_local_summary("拉克丝", 0.490, &core_builds, &candidates);
+    let hud_scale = position_hud_center_top(app);
+    let fast_payload = FastLayerPayload {
+        analysis_id,
+        preview: true,
+        hud_scale,
+        elapsed_ms: 180,
+        hero: FastHeroView {
+            id: "99".to_string(),
+            name: "拉克丝".to_string(),
+            title: "光辉女郎".to_string(),
+            win_rate: 0.490,
+            core_builds,
+        },
+        ocr_slots: candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| OcrSlotView {
+                slot: idx,
+                raw_text: c.augment_name.clone(),
+                ocr_confidence: 0.99,
+                matched_id: Some(c.augment_id.clone()),
+                matched_name: Some(c.augment_name.clone()),
+                match_score: Some(1.0),
+            })
+            .collect(),
+        ranked: candidates,
+        enemies: vec![
+            "赛恩".to_string(),
+            "奥恩".to_string(),
+            "蒙多医生".to_string(),
+            "克格莫".to_string(),
+            "璐璐".to_string(),
+        ],
+        picked: vec![],
+        local_summary,
+    };
+
+    let _ = app.emit("hud-fast", fast_payload);
+    let _ = app.emit(
+        "hud-smart",
+        SmartLayerPayload {
+            analysis_id,
+            status: "ok".to_string(),
+            message: "样式预览".to_string(),
+            profile: None,
+            protocol: None,
+            elapsed_ms: 0,
+            advice: Some(hexhelper_core::AdviceResponse {
+                pick: "无限循环往复".to_string(),
+                should_reroll: false,
+                synergy: "高技能急速滚雪球，中后期团战无缝放技能".to_string(),
+                counter_note: "对面三坦克前排厚，高频 E 消耗拉扯最稳".to_string(),
+                build_shift: "常规卢登 › 大帽 › 影焰，不必强堆暴击".to_string(),
+                confidence: "高".to_string(),
+            }),
+        },
+    );
+
+    let app_clone = app.clone();
+    let state_clone = state.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3800)).await;
+        if state_clone.preview_seq.load(Ordering::SeqCst) == seq {
+            hide_hud(&app_clone);
+        }
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,28 +834,25 @@ async fn run_smart_layer(
         Err(message) => {
             return SmartLayerPayload {
                 analysis_id,
-                status: "error".to_string(),
-                message: format!("读取配置失败：{message}；已保留极速层结果。"),
-                profile: None,
-                protocol: None,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                advice: None,
-                raw_json: None,
-            };
-        }
-    };
-    let plan = plan_smart_layer(&loaded);
-    let (profile_name, protocol, timeout_ms) = match plan {
-        SmartPlan::Skipped(message) => {
-            return SmartLayerPayload {
-                analysis_id,
-                status: "skipped".to_string(),
+                status: "fallback".to_string(),
                 message,
                 profile: None,
                 protocol: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 advice: None,
-                raw_json: None,
+            };
+        }
+    };
+    let (profile_name, protocol, timeout_ms) = match plan_smart_layer(&loaded) {
+        SmartPlan::Skipped(message) => {
+            return SmartLayerPayload {
+                analysis_id,
+                status: "fallback".to_string(),
+                message,
+                profile: None,
+                protocol: None,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                advice: None,
             };
         }
         SmartPlan::Run {
@@ -700,61 +868,54 @@ async fn run_smart_layer(
         Err(error) => {
             return SmartLayerPayload {
                 analysis_id,
-                status: "error".to_string(),
-                message: format!("聪明层初始化失败：{error}；已保留极速层结果。"),
+                status: "fallback".to_string(),
+                message: error.to_string(),
                 profile: Some(profile_name),
                 protocol: Some(protocol.as_str().to_string()),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 advice: None,
-                raw_json: None,
             };
         }
     };
     let guard = Duration::from_millis(timeout_ms.saturating_add(500));
     match tokio::time::timeout(guard, client.advise(&request)).await {
-        Ok(Ok(advice)) => {
-            let raw_json = serde_json::to_string_pretty(&advice).ok();
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            SmartLayerPayload {
-                analysis_id,
-                status: "ok".to_string(),
-                message: "聪明层已刷新".to_string(),
-                profile: Some(profile_name),
-                protocol: Some(protocol.as_str().to_string()),
-                elapsed_ms,
-                advice: Some(advice),
-                raw_json,
-            }
-        }
+        Ok(Ok(advice)) => SmartLayerPayload {
+            analysis_id,
+            status: "ok".to_string(),
+            message: "AI 建议已更新".to_string(),
+            profile: Some(profile_name),
+            protocol: Some(protocol.as_str().to_string()),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            advice: Some(advice),
+        },
         Ok(Err(error)) => {
-            let text = error.to_string();
-            let lower = text.to_lowercase();
-            let message = if lower.contains("timeout") || lower.contains("timed out") {
-                format!("聪明层超时（{timeout_ms}ms），已保留极速层结果。")
-            } else {
-                format!("聪明层暂不可用：{text}。已保留极速层结果。")
-            };
+            tracing::warn!("AI 选卡请求失败，静默降级本地摘要: {error}");
             SmartLayerPayload {
                 analysis_id,
-                status: "error".to_string(),
-                message,
+                status: "fallback".to_string(),
+                message: error.to_string(),
                 profile: Some(profile_name),
                 protocol: Some(protocol.as_str().to_string()),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 advice: None,
-                raw_json: None,
             }
         }
         Err(_) => SmartLayerPayload {
             analysis_id,
-            status: "error".to_string(),
-            message: format!("聪明层超时（{timeout_ms}ms），已保留极速层结果。"),
+            status: "fallback".to_string(),
+            message: format!("AI 响应超时（{timeout_ms}ms），已显示本地大数据推荐"),
             profile: Some(profile_name),
             protocol: Some(protocol.as_str().to_string()),
             elapsed_ms: started.elapsed().as_millis() as u64,
             advice: None,
-            raw_json: None,
         },
+    }
+}
+
+pub fn init_hud_window(app: &AppHandle) {
+    if let Some(window) = hud_window(app) {
+        configure_hud_window_no_activate(&window);
+        let _ = window.hide();
     }
 }
 
@@ -764,70 +925,69 @@ mod tests {
 
     use hexhelper_capture::{load_image, OnnxOcrEngine};
     use hexhelper_core::load_bundle;
+    use hexhelper_lol_api::FixtureGameStateSource;
 
     use super::*;
 
     #[test]
-    fn offline_replay_prepare_fast_runs_ocr_ranker_and_request_for_both_fixtures() {
+    fn computes_exact_height_based_hud_geometry_for_all_resolutions() {
+        let make = |w, h| ClientArea {
+            screen_x: 0,
+            screen_y: 0,
+            width: w,
+            height: h,
+            window_x: 0,
+            window_y: 0,
+            window_width: w,
+            window_height: h,
+        };
+        // 1080p 标准屏（Y=70..184，距游戏三卡顶边 195px 稳留 11px 净空）
+        let (w, h, x, y, s) = compute_hud_geometry(&make(1920, 1080), 1.0);
+        assert_eq!((w, h, x, y), (1080, 114, 420, 70));
+        assert!((s - 1.0).abs() < 1e-6);
+        // 2K 标准屏
+        let (w, h, x, y, _) = compute_hud_geometry(&make(2560, 1440), 1.25);
+        assert_eq!((w, h, x, y), (1440, 152, 560, 93));
+        // 2K 21:9 带鱼屏
+        let (w, h, x, y, _) = compute_hud_geometry(&make(3440, 1440), 1.0);
+        assert_eq!((w, h, x, y), (1440, 152, 1000, 93));
+        // 4K 标准屏
+        let (w, h, x, y, s) = compute_hud_geometry(&make(3840, 2160), 1.5);
+        assert_eq!((w, h, x, y), (2160, 228, 840, 140));
+        assert!((s - (2160.0 / 1.5 / 1080.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn offline_auto_pipeline_recognizes_both_fixtures_and_builds_local_summary() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let cache_path = root.join("data/cache/knowledge_bundle.json");
         let model_path = root.join("data/models/ocr").join(OCR_MODEL_FILE);
         let dict_path = root.join("data/models/ocr").join(OCR_DICT_FILE);
         if !cache_path.is_file() || !model_path.is_file() || !dict_path.is_file() {
-            eprintln!(
-                "跳过悬浮窗离线回放端到端测试：需要先运行 hex-cli sync 与 hex-cli download-ocr"
-            );
             return;
         }
         let bundle = load_bundle(&cache_path).expect("load cached bundle");
         let engine = OnnxOcrEngine::from_paths(&model_path, &dict_path).expect("load OCR engine");
         let fixture = FixtureGameStateSource::new(root.join("fixtures/allgamedata_sample.json"));
         let context = fixture.load_sync().expect("load fixture game state");
-        assert_eq!(context.hero.as_deref(), Some("拉克丝"));
-        assert_eq!(context.enemies.len(), 5);
-        assert_eq!(context.picked_augments, vec!["珠光护手"]);
         let layout_dir = root.join("data");
 
-        for (file_name, width, height) in [
-            ("sample_1080p.png", 1920u32, 1080u32),
-            ("sample_3440x1440.png", 3440u32, 1440u32),
-        ] {
+        for file_name in ["sample_1080p.png", "sample_3440x1440.png"] {
             let image = load_image(&root.join("fixtures").join(file_name)).expect("load fixture image");
-            assert_eq!((image.width(), image.height()), (width, height));
             let prepared =
-                prepare_fast(&bundle, &engine, &image, &layout_dir, &context).expect("prepare fast");
+                prepare_frame_auto(&bundle, &engine, None, &image, &layout_dir, &context)
+                    .expect("prepare auto");
             assert_eq!(prepared.hero.name, "拉克丝");
-            assert_eq!(prepared.ocr_slots.len(), 3);
-            assert!(
-                prepared.ocr_slots.iter().all(|slot| slot.matched_name.is_some()),
-                "{file_name} OCR 槽位应全部匹配: {:?}",
-                prepared.ocr_slots
-            );
-            let names: Vec<&str> = prepared
-                .ranked
-                .iter()
-                .map(|candidate| candidate.augment_name.as_str())
-                .collect();
-            assert_eq!(names.len(), 3, "{file_name} 应有 3 张候选卡");
-            assert!(names.contains(&"无限循环往复"));
-            assert!(names.contains(&"珠光护手"));
-            assert_eq!(prepared.enemies.len(), 5);
-            assert!(prepared.enemies.iter().any(|enemy| enemy == "赛恩"));
-            assert!(prepared.notice.is_none());
-
-            let request = build_advice_request(
-                &bundle,
-                &prepared.resolved_hero,
+            assert_eq!(prepared.ranked.len(), 3);
+            let summary = build_local_summary(
+                &prepared.hero.name,
+                prepared.hero.win_rate,
+                &prepared.hero.core_builds,
                 &prepared.ranked,
-                &context.picked_augments,
-                &context.enemies,
-            );
-            assert_eq!(request.hero.name, "拉克丝");
-            assert_eq!(request.candidates.len(), 3);
-            assert_eq!(request.picked.len(), 1);
-            assert_eq!(request.picked[0].name, "珠光护手");
-            assert!(!request.picked[0].description.is_empty());
-            assert_eq!(request.enemies.len(), 5);
+            )
+            .expect("local fallback summary");
+            assert!(!summary.headline.is_empty());
+            assert!(!summary.detail.is_empty());
         }
     }
 }

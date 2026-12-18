@@ -7,11 +7,13 @@ pub mod ranker;
 mod test_support;
 
 pub use data::{
-    fetch_bundle, load_bundle, normalize_cdragon_asset_path, sync_and_save, AugmentInfo,
-    AugmentStat, BundleMeta, CoreBuild, DataError, HeroInfo, KnowledgeBundle, SyncSource,
-    DEFAULT_CACHE_PATH, DEFAULT_CDRAGON_BASE,
+    fetch_bundle, fetch_latest_meta, load_bundle, normalize_cdragon_asset_path, sync_and_save,
+    AugmentInfo, AugmentStat, BundleMeta, CoreBuild, DataError, HeroInfo, KnowledgeBundle,
+    RemotePatchMeta, SyncSource, DEFAULT_CACHE_PATH, DEFAULT_CDRAGON_BASE,
 };
-pub use advice::{build_advice_request, resolve_hero_display};
+pub use advice::{
+    build_advice_request, build_local_summary, resolve_hero_display, LocalFallbackSummary,
+};
 pub use llm::{
     build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
     AdvicePickedAugment, AdviceRequest, AdviceResponse, AppConfig, ConfigError, HotkeyConfig,

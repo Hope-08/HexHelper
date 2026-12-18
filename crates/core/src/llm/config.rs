@@ -54,6 +54,8 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
@@ -63,6 +65,8 @@ impl ReasoningEffort {
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
+            ReasoningEffort::XHigh => "xhigh",
+            ReasoningEffort::Max => "max",
         }
     }
 }
@@ -98,6 +102,8 @@ pub struct AppConfig {
     pub llm: LlmConfig,
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
+    #[serde(default = "default_true")]
+    pub auto_detect: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -246,6 +252,8 @@ mod tests {
             ("low", ReasoningEffort::Low),
             ("medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
         ] {
             let text = format!(
                 r#"{{

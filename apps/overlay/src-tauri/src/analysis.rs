@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hexhelper_core::{AdviceResponse, CandidateScore, Protocol};
+use hexhelper_core::{AdviceResponse, CandidateScore, LocalFallbackSummary, Protocol};
 use serde::Serialize;
 
 use crate::portable::LoadedConfig;
@@ -21,24 +21,26 @@ impl AnalysisGate {
     }
 }
 
-/// 本局已选海克斯跟踪：合并对局上下文已选与手动标记，并支持“新对局清空已选”。
+/// 本局已选海克斯跟踪：合并对局上下文已选与自动光标推断，支持新局自动清空。
 #[derive(Debug, Default)]
 pub struct PickedTracker {
     picked: Vec<String>,
-    context_fingerprint: Option<String>,
-    dismissed_context: Option<String>,
+    match_key: Option<String>,
 }
 
 impl PickedTracker {
-    pub fn observe_context(&mut self, fingerprint: &str, context_picked: &[String]) {
-        self.context_fingerprint = Some(fingerprint.to_string());
-        if self.dismissed_context.as_deref() == Some(fingerprint) {
-            return;
+    /// 当检测到新对局（英雄变化或局内时间重置）时清空上一局记录，并同步官方接口已选。
+    pub fn observe_match(&mut self, match_key: &str, game_time_secs: u64, context_picked: &[String]) -> bool {
+        let is_new_match = self.match_key.as_deref() != Some(match_key)
+            || (game_time_secs < 45 && !self.picked.is_empty() && context_picked.is_empty());
+        if is_new_match {
+            self.picked.clear();
+            self.match_key = Some(match_key.to_string());
         }
-        self.dismissed_context = None;
         for name in context_picked {
             self.mark(name);
         }
+        is_new_match
     }
 
     pub fn mark(&mut self, name: &str) -> bool {
@@ -53,9 +55,12 @@ impl PickedTracker {
         true
     }
 
-    pub fn clear_for_new_match(&mut self) {
+    pub fn clear(&mut self) {
         self.picked.clear();
-        self.dismissed_context = self.context_fingerprint.clone();
+    }
+
+    pub fn len(&self) -> usize {
+        self.picked.len()
     }
 
     pub fn list(&self) -> Vec<String> {
@@ -73,22 +78,20 @@ pub enum SmartPlan {
     },
 }
 
-/// 两阶段管道中聪明层的纯决策逻辑：禁用 / 配置无效 / 缺少 Key 时跳过并给出温和提示。
+/// 两阶段管道中聪明层的纯决策逻辑：禁用 / 配置无效 / 缺少 Key 时静默降级本地摘要。
 pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
     if !loaded.config.llm.enabled {
-        return SmartPlan::Skipped(
-            "配置中已关闭聪明层（llm.enabled=false），仅显示极速层结果。".to_string(),
-        );
+        return SmartPlan::Skipped("未开启 AI 选卡建议，当前显示本地大数据推荐。".to_string());
     }
     let resolved = match loaded.config.llm.resolve() {
         Ok(resolved) => resolved,
-        Err(error) => return SmartPlan::Skipped(format!("LLM 配置无效：{error}，仅显示极速层结果。")),
+        Err(error) => return SmartPlan::Skipped(format!("配置无效：{error}")),
     };
     if resolved.profile.protocol != Protocol::Ollama
         && resolved.profile.api_key.trim().is_empty()
     {
         return SmartPlan::Skipped(format!(
-            "未配置 API Key（profile={}），请在设置页填写后重新识卡；已保留极速层结果。",
+            "未配置 API Key（profile={}），当前显示本地大数据推荐。",
             resolved.name
         ));
     }
@@ -100,21 +103,12 @@ pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct FastItemView {
-    pub id: String,
-    pub name: String,
-    pub icon_path: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct FastHeroView {
     pub id: String,
     pub name: String,
     pub title: String,
     pub win_rate: f64,
-    pub icon_path: String,
     pub core_builds: Vec<Vec<String>>,
-    pub core_build_items: Vec<FastItemView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,18 +124,15 @@ pub struct OcrSlotView {
 #[derive(Debug, Clone, Serialize)]
 pub struct FastLayerPayload {
     pub analysis_id: u64,
-    pub origin: String,
-    pub source_label: String,
+    pub preview: bool,
+    pub hud_scale: f64,
     pub elapsed_ms: u64,
-    pub image_width: u32,
-    pub image_height: u32,
     pub hero: FastHeroView,
     pub ocr_slots: Vec<OcrSlotView>,
     pub ranked: Vec<CandidateScore>,
     pub enemies: Vec<String>,
     pub picked: Vec<String>,
-    pub layout_source: String,
-    pub notice: Option<String>,
+    pub local_summary: Option<LocalFallbackSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,25 +144,23 @@ pub struct SmartLayerPayload {
     pub protocol: Option<String>,
     pub elapsed_ms: u64,
     pub advice: Option<AdviceResponse>,
-    pub raw_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct AnalysisErrorPayload {
-    pub analysis_id: u64,
-    pub message: String,
+pub struct WatcherStatusPayload {
+    pub state: String,
+    pub label: String,
+    pub auto_detect: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HudThemePayload {
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppNoticePayload {
     pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct OverlayStatePayload {
-    pub click_through: bool,
-    pub visible: bool,
-    pub hud_mode: String,
 }
 
 #[cfg(test)]
@@ -200,24 +189,20 @@ mod tests {
     }
 
     #[test]
-    fn picked_tracker_merges_context_and_manual_marks_then_clears_same_match() {
+    fn picked_tracker_resets_on_new_match_and_dedups() {
         let mut tracker = PickedTracker::default();
-        tracker.observe_context("fixture|lux", &["珠光护手".to_string()]);
-        assert_eq!(tracker.list(), vec!["珠光护手"]);
+        assert!(tracker.observe_match("lux|sion", 120, &["珠光护手".to_string()]));
         assert!(tracker.mark("尤里卡"));
         assert!(!tracker.mark("尤里卡"));
         assert_eq!(tracker.list(), vec!["珠光护手", "尤里卡"]);
 
-        // 同一对局清空后再次分析不会重新灌入旧上下文。
-        tracker.clear_for_new_match();
-        tracker.observe_context("fixture|lux", &["珠光护手".to_string()]);
-        assert!(tracker.list().is_empty());
+        // 同一对局不清空
+        assert!(!tracker.observe_match("lux|sion", 240, &[]));
+        assert_eq!(tracker.list(), vec!["珠光护手", "尤里卡"]);
 
-        // 检测到新的对局上下文后恢复合并。
-        tracker.observe_context("fixture|garen", &["秘术冲拳".to_string()]);
-        assert_eq!(tracker.list(), vec!["秘术冲拳"]);
-        tracker.mark("珠光护手");
-        assert_eq!(tracker.list(), vec!["秘术冲拳", "珠光护手"]);
+        // 换英雄开新局自动清空
+        assert!(tracker.observe_match("garen|lux", 15, &[]));
+        assert!(tracker.list().is_empty());
     }
 
     #[test]

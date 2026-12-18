@@ -1,8 +1,12 @@
+use std::collections::HashSet;
+use std::path::Path;
+
 use hexhelper_core::{resolve_augment, KnowledgeBundle, ResolvedAugment};
 use image::RgbaImage;
 
+use crate::det::OnnxOcrDetEngine;
 use crate::error::CaptureError;
-use crate::geo::PixelRect;
+use crate::geo::{NormRect, PixelRect};
 use crate::layout::LayoutConfig;
 use crate::ocr::{OcrEngine, OcrLine};
 
@@ -20,6 +24,15 @@ pub struct MatchedSlot {
     pub raw_text: String,
     pub ocr_confidence: f32,
     pub resolved: Option<ResolvedAugment>,
+}
+
+/// 免校准全自动识别输出：包含匹配槽位、真实像素框及是否触发了 DET 自动学习。
+#[derive(Debug, Clone)]
+pub struct AutoRecognizeResult {
+    pub slots: Vec<MatchedSlot>,
+    pub rects: Vec<PixelRect>,
+    pub used_det: bool,
+    pub auto_learned: bool,
 }
 
 /// 按布局裁剪 3 个槽位并逐个调用 OCR 引擎。
@@ -58,6 +71,171 @@ pub fn match_slots_to_bundle(
             resolved: resolve_augment(bundle, &slot.text),
         })
         .collect()
+}
+
+fn unique_match_count(slots: &[MatchedSlot]) -> usize {
+    let mut ids = HashSet::new();
+    for slot in slots {
+        if let Some(resolved) = &slot.resolved {
+            ids.insert(resolved.id.as_str());
+        }
+    }
+    ids.len()
+}
+
+/// 免校准混合识卡管线：先走快路径（默认/已学习比例），未 3/3 命中时自动用 DET+REC 扫描中部区域并自学习坐标。
+pub fn recognize_auto(
+    rec_engine: &dyn OcrEngine,
+    det_engine: Option<&OnnxOcrDetEngine>,
+    frame: &RgbaImage,
+    layout_dir: &Path,
+    bundle: &KnowledgeBundle,
+) -> Result<AutoRecognizeResult, CaptureError> {
+    let layout = LayoutConfig::load_for_resolution(layout_dir, frame.width(), frame.height())?;
+    let fast_rec = recognize_layout(rec_engine, frame, &layout)?;
+    let fast_slots = match_slots_to_bundle(bundle, &fast_rec);
+    let fast_rects: Vec<PixelRect> = fast_rec.iter().map(|item| item.rect).collect();
+    let fast_hits = unique_match_count(&fast_slots);
+
+    if fast_hits >= 3 {
+        return Ok(AutoRecognizeResult {
+            slots: fast_slots,
+            rects: fast_rects,
+            used_det: false,
+            auto_learned: false,
+        });
+    }
+
+    let Some(det) = det_engine else {
+        return Ok(AutoRecognizeResult {
+            slots: fast_slots,
+            rects: fast_rects,
+            used_det: false,
+            auto_learned: false,
+        });
+    };
+
+    let boxes = det.detect_center_boxes(frame)?;
+    let min_h = ((frame.height() as f64) * 0.014).round().max(12.0) as u32;
+    let max_h = ((frame.height() as f64) * 0.10).round().max(40.0) as u32;
+
+    struct DetHit {
+        rect: PixelRect,
+        raw_text: String,
+        ocr_confidence: f32,
+        resolved: ResolvedAugment,
+    }
+
+    let mut det_hits: Vec<DetHit> = Vec::new();
+    for rect in boxes {
+        if rect.height < min_h || rect.height > max_h || rect.width < rect.height {
+            continue;
+        }
+        let Ok(crop) = rect.crop_from(frame) else {
+            continue;
+        };
+        let Ok(line) = rec_engine.recognize(&crop) else {
+            continue;
+        };
+        let trimmed = line.text.trim();
+        let char_len = trimmed.chars().count();
+        if char_len < 2 || char_len > 14 {
+            continue;
+        }
+        let Some(resolved) = resolve_augment(bundle, trimmed) else {
+            continue;
+        };
+        if resolved.match_score < 0.72 {
+            continue;
+        }
+        if let Some(existing) = det_hits
+            .iter_mut()
+            .find(|item| item.resolved.id == resolved.id)
+        {
+            if resolved.match_score > existing.resolved.match_score {
+                *existing = DetHit {
+                    rect,
+                    raw_text: trimmed.to_string(),
+                    ocr_confidence: line.confidence,
+                    resolved,
+                };
+            }
+        } else {
+            det_hits.push(DetHit {
+                rect,
+                raw_text: trimmed.to_string(),
+                ocr_confidence: line.confidence,
+                resolved,
+            });
+        }
+    }
+
+    if det_hits.len() <= fast_hits {
+        return Ok(AutoRecognizeResult {
+            slots: fast_slots,
+            rects: fast_rects,
+            used_det: true,
+            auto_learned: false,
+        });
+    }
+
+    // 保留置信度最高的最多 3 个海克斯标题框，并按画面左 -> 中 -> 右排序。
+    det_hits.sort_by(|a, b| {
+        b.resolved
+            .match_score
+            .total_cmp(&a.resolved.match_score)
+            .then_with(|| b.ocr_confidence.total_cmp(&a.ocr_confidence))
+    });
+    det_hits.truncate(3);
+    det_hits.sort_by_key(|item| item.rect.x);
+
+    let mut auto_learned = false;
+    if det_hits.len() == 3 {
+        let min_y = det_hits.iter().map(|h| h.rect.y).min().unwrap_or(0);
+        let max_y = det_hits.iter().map(|h| h.rect.y).max().unwrap_or(0);
+        let max_spread = ((frame.height() as f64) * 0.14).round() as u32;
+        if max_y.saturating_sub(min_y) <= max_spread {
+            let fw = frame.width() as f64;
+            let fh = frame.height() as f64;
+            let learned = LayoutConfig {
+                slots: det_hits
+                    .iter()
+                    .map(|hit| NormRect {
+                        dx: (hit.rect.x as f64 - fw / 2.0) / fh,
+                        dy: (hit.rect.y as f64 - fh / 2.0) / fh,
+                        w: hit.rect.width as f64 / fh,
+                        h: hit.rect.height as f64 / fh,
+                    })
+                    .collect(),
+            };
+            if learned.validate().is_ok()
+                && learned
+                    .save_for_resolution(layout_dir, frame.width(), frame.height())
+                    .is_ok()
+            {
+                auto_learned = true;
+            }
+        }
+    }
+
+    let rects: Vec<PixelRect> = det_hits.iter().map(|item| item.rect).collect();
+    let slots: Vec<MatchedSlot> = det_hits
+        .into_iter()
+        .enumerate()
+        .map(|(slot, item)| MatchedSlot {
+            slot,
+            raw_text: item.raw_text,
+            ocr_confidence: item.ocr_confidence,
+            resolved: Some(item.resolved),
+        })
+        .collect();
+
+    Ok(AutoRecognizeResult {
+        slots,
+        rects,
+        used_det: true,
+        auto_learned,
+    })
 }
 
 #[cfg(test)]

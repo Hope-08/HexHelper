@@ -245,6 +245,8 @@ pub fn parse_champ_select_session(session: &Value, phase: &str) -> LiveMatchCont
     LiveMatchContext {
         source: "lcu".to_string(),
         phase: phase.to_string(),
+        game_mode: String::new(),
+        game_time_secs: 0,
         hero,
         enemies,
         picked_augments: Vec::new(),
@@ -298,6 +300,8 @@ pub fn parse_gameflow_session(
     LiveMatchContext {
         source: "lcu".to_string(),
         phase: phase.to_string(),
+        game_mode: String::new(),
+        game_time_secs: 0,
         hero,
         enemies,
         picked_augments: Vec::new(),
