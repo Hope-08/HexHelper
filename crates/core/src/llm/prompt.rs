@@ -57,15 +57,16 @@ pub struct AdviceRequest {
 }
 
 pub const SYSTEM_PROMPT: &str = "你是《英雄联盟》海克斯大乱斗（ARAM: Mayhem）的决策顾问。\
-严格规则：1) 只能引用用户消息中提供的英雄、海克斯/属性碎片原文描述、胜率与场次数据，禁止编造未提供的机制、数值或海克斯。\
+严格规则：1) 只能引用用户消息中提供的英雄、海克斯原文描述、胜率与场次数据，禁止编造未提供的机制、数值或海克斯。\
 2) 若海克斯原文中无明确联动机制，synergy 必须写“无明显质变”。3) 结合 Wilson 置信下界、样本量、标签与敌方阵容给出稳健选择。\
-若候选为属性碎片（没有胜率样本），按碎片效果与英雄属性、敌方阵容选择，should_reroll 必须为 false。\
 4) 只输出一个纯 JSON 对象，不要 Markdown 代码围栏或任何解释文字。\
-JSON 字段：pick（推荐卡名，必须来自候选列表）、should_reroll（布尔）、synergy（与已选海克斯联动点）、\
+JSON 字段：pick（推荐海克斯名称，必须来自候选列表）、should_reroll（布尔）、synergy（与已选海克斯联动点）、\
 counter_note（针对敌方阵容的考量）、build_shift（出装变阵或技能绑定提醒）、confidence（高/中/低）。\
 其中 synergy、counter_note、build_shift 三项中文合计不超过 120 字。";
 
 const DESCRIPTION_LIMIT: usize = 160;
+/// AI 建议说明字段的长度上限，避免模型异常输出超长文本回显到 HUD。
+const ADVICE_NOTE_CHAR_LIMIT: usize = 120;
 
 pub fn localize_core_builds(
     core_builds: &[Vec<String>],
@@ -122,13 +123,6 @@ pub fn build_prompt(request: &AdviceRequest) -> (String, String) {
         }
     }
 
-    if request
-        .candidates
-        .iter()
-        .any(|candidate| candidate.rarity == crate::shards::STAT_SHARD_RARITY)
-    {
-        user.push_str("【提示】本组为属性碎片选择，没有胜率样本；请按碎片效果、英雄属性与阵容选择，不要建议刷新。\n");
-    }
     user.push_str("【候选海克斯（权威数据）】\n");
     for (index, candidate) in request.candidates.iter().enumerate() {
         let tags = if candidate.tags.is_empty() {
@@ -180,12 +174,16 @@ fn truncate_chars(input: &str, limit: usize) -> String {
     truncated
 }
 
-/// 容错解析 LLM 输出：支持 ```json 围栏、前后附加说明文字。
+/// 容错解析 LLM 输出：支持 ```json 围栏、前后附加说明文字，并截断超长说明字段。
 pub fn parse_advice_json(raw: &str) -> Result<AdviceResponse, LlmError> {
     let json_text = extract_json_object(raw)?;
-    serde_json::from_str::<AdviceResponse>(&json_text).map_err(|error| {
+    let mut advice: AdviceResponse = serde_json::from_str(&json_text).map_err(|error| {
         LlmError::Parse(format!("无法解析建议 JSON ({error}): {json_text}"))
-    })
+    })?;
+    advice.synergy = truncate_chars(&advice.synergy, ADVICE_NOTE_CHAR_LIMIT);
+    advice.counter_note = truncate_chars(&advice.counter_note, ADVICE_NOTE_CHAR_LIMIT);
+    advice.build_shift = truncate_chars(&advice.build_shift, ADVICE_NOTE_CHAR_LIMIT);
+    Ok(advice)
 }
 
 fn extract_json_object(raw: &str) -> Result<String, LlmError> {
@@ -278,6 +276,21 @@ mod tests {
     fn parse_reports_invalid_payload() {
         assert!(parse_advice_json("没有 JSON").is_err());
         assert!(parse_advice_json(r#"{"should_reroll": true}"#).is_err());
+    }
+
+    #[test]
+    fn parse_truncates_overlong_advice_note_fields() {
+        let long = "长".repeat(300);
+        let body = format!(
+            r#"{{"pick":"珠光护手","synergy":"{long}","counter_note":"{long}","build_shift":"{long}","confidence":"高"}}"#
+        );
+        let parsed = parse_advice_json(&body).unwrap();
+        assert_eq!(parsed.pick, "珠光护手");
+        assert_eq!(parsed.confidence, "高");
+        for field in [&parsed.synergy, &parsed.counter_note, &parsed.build_shift] {
+            assert_eq!(field.chars().count(), ADVICE_NOTE_CHAR_LIMIT + 1);
+            assert!(field.ends_with('…'));
+        }
     }
 
     #[test]

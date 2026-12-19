@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 use hexhelper_capture::{
     band_fingerprint, capture_screen_rect, center_frame_signature, client_area_from_hwnd,
     cursor_screen_pos, enable_per_monitor_v2, find_lol_window, fingerprint_diff, is_blank_frame,
-    is_lol_foreground, layout_path, recognize_auto, recognize_layout_band, recognized_from_auto,
-    slot_gate, ClientArea, LayoutConfig, PixelRect, RecognizedSlot, XcapFrameCapturer,
+    is_lol_foreground, layout_path, offer_gate, recognize_auto, recognize_offer_band,
+    recognized_from_auto, ClientArea, LayoutConfig, PixelRect, RecognizedSlot, XcapFrameCapturer,
     FINGERPRINT_REUSE_DIFF,
 };
-use hexhelper_core::resolve_stat_shard;
 use hexhelper_lol_api::{GameStateSource, LiveClientApiSource, LiveMatchContext};
 use image::RgbaImage;
 use tauri::{AppHandle, Manager};
@@ -24,33 +23,76 @@ use crate::win32_ext::lower_current_thread_priority;
 
 const DATA_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const IDLE_POLL_MS: u64 = 1500;
-const HEARTBEAT_POLL_MS: u64 = 500;
-const ACTIVE_POLL_MS: u64 = 320;
+const HEARTBEAT_POLL_MS: u64 = 300;
+const ACTIVE_POLL_MS: u64 = 220;
 const AI_DEBOUNCE_MS: u64 = 400;
 const ACTIVITY_WINDOW_SECS: u64 = 10;
-const NO_MATCH_BACKOFF_MS: u64 = 4000;
-const OCR_RETRY_BACKOFF_MS: u64 = 1000;
+const POST_PICK_FAST_MS: u64 = 4500;
+const OCR_RETRY_BACKOFF_MS: u64 = 450;
+const OCR_IDLE_BACKOFF_MS: u64 = 1200;
+/// 门禁连续零匹配时的退避，避免误通过场景持续跑 OCR。
+const OCR_ZERO_MATCH_ACTIVE_MS: u64 = 1500;
+const OCR_ZERO_MATCH_IDLE_MS: u64 = 3000;
+const FORCED_OCR_ACTIVE_MS: u64 = 2500;
+const FORCED_OCR_IDLE_MS: u64 = 5000;
+/// 无布局/整帧路径的独立 OCR 节流：活跃约 1.2s、空闲 5s。
+const FULL_FRAME_OCR_ACTIVE_MS: u64 = 1200;
+const FULL_FRAME_OCR_IDLE_MS: u64 = 5000;
+const VISIBLE_RECHECK_MS: u64 = 400;
 const SIGNATURE_REUSE_MS: u64 = 10_000;
 const CONFIRM_READS: u8 = 2;
 const HIDE_MISSES: u8 = 3;
 const HIDE_GRACE_MS: u64 = 1500;
-const CONTEXT_POLL_MS: u64 = 1000;
+const CONTEXT_POLL_MS: u64 = 500;
 const CONTEXT_STALE_MS: u64 = 2500;
 const BAND_MARGIN: f64 = 0.06;
-const AUGMENT_PICK_LEVELS: [u64; 4] = [3, 7, 11, 15];
+/// 新一组选卡替换上一组时，上一组至少稳定显示该时长才允许补记选择，避免重随误记。
+const REPLACED_OFFER_MIN_STABLE_MS: u64 = 1400;
+/// 消失点击推断：标题上方 / 下方允许范围（占客户区高度）与横向槽位范围系数。
+const CURSOR_ABOVE_TITLE_FRACTION: f64 = 0.10;
+const CURSOR_BELOW_TITLE_FRACTION: f64 = 0.22;
+const CURSOR_SLOT_X_RATIO: f64 = 0.70;
 
+#[derive(Clone)]
 struct DisplayedSelection {
     combo_key: String,
     slot_names: Vec<Option<String>>,
     slot_rects: Vec<PixelRect>,
     client_area: ClientArea,
     last_cursor: Option<(i32, i32)>,
+    shown_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FingerprintSource {
+    Band,
+    FullFrame,
 }
 
 struct BandMemo {
     fingerprint: [u8; 64],
     at: Instant,
     recognized: Vec<RecognizedSlot>,
+    source: FingerprintSource,
+    layout: Option<LayoutConfig>,
+    slot_count: usize,
+}
+
+impl BandMemo {
+    fn reusable(
+        &self,
+        fingerprint: &[u8; 64],
+        source: FingerprintSource,
+        layout: Option<&LayoutConfig>,
+        expected_slot_count: Option<usize>,
+        now: Instant,
+    ) -> bool {
+        now.duration_since(self.at) < Duration::from_millis(SIGNATURE_REUSE_MS)
+            && self.source == source
+            && self.layout.as_ref() == layout
+            && expected_slot_count.is_none_or(|count| self.slot_count == count)
+            && fingerprint_diff(&self.fingerprint, fingerprint) <= FINGERPRINT_REUSE_DIFF
+    }
 }
 
 #[derive(Clone)]
@@ -64,6 +106,7 @@ pub(crate) struct ProbeFrame {
     pub(crate) client_area: ClientArea,
     pub(crate) image: RgbaImage,
     pub(crate) band: Option<ProbeBand>,
+    pub(crate) full_frame: bool,
 }
 
 struct WatchState {
@@ -72,8 +115,15 @@ struct WatchState {
     hud_hidden_by_focus: bool,
     focus_paused: bool,
     active_until: Option<Instant>,
-    last_stage_reached: usize,
+    last_level: u64,
+    was_dead: bool,
+    preferred_slot_count: Option<usize>,
+    last_forced_ocr_at: Option<Instant>,
     backoff_until: Option<Instant>,
+    last_gate_active_slots: u8,
+    ocr_zero_match_streak: u32,
+    zero_match_until: Option<Instant>,
+    suppress_disappear_inference: bool,
     memo: Option<BandMemo>,
     pending_combo: Option<(String, u8)>,
     last_good_at: Option<Instant>,
@@ -87,8 +137,15 @@ impl WatchState {
             hud_hidden_by_focus: false,
             focus_paused: false,
             active_until: None,
-            last_stage_reached: 0,
+            last_level: 0,
+            was_dead: false,
+            preferred_slot_count: None,
+            last_forced_ocr_at: None,
             backoff_until: None,
+            last_gate_active_slots: 0,
+            ocr_zero_match_streak: 0,
+            zero_match_until: None,
+            suppress_disappear_inference: false,
             memo: None,
             pending_combo: None,
             last_good_at: None,
@@ -99,14 +156,26 @@ impl WatchState {
         self.miss_streak = 0;
         self.active_until = None;
         self.backoff_until = None;
+        self.last_gate_active_slots = 0;
+        self.ocr_zero_match_streak = 0;
+        self.zero_match_until = None;
+        self.suppress_disappear_inference = false;
         self.memo = None;
         self.pending_combo = None;
         self.last_good_at = None;
+        self.last_forced_ocr_at = None;
+    }
+
+    fn reset_zero_match_backoff(&mut self) {
+        self.ocr_zero_match_streak = 0;
+        self.zero_match_until = None;
     }
 
     fn reset_match(&mut self) {
         self.clear_transient();
-        self.last_stage_reached = 0;
+        self.last_level = 0;
+        self.was_dead = false;
+        self.preferred_slot_count = None;
         self.hud_hidden_by_focus = false;
         self.focus_paused = false;
     }
@@ -122,12 +191,21 @@ enum Attempt {
     },
 }
 
-/// 等级 3/7/11/15 对应本局第 1~4 次海克斯三选一阶段。
-fn pick_stage_count(level: u64) -> usize {
-    AUGMENT_PICK_LEVELS
-        .iter()
-        .filter(|&&threshold| level >= threshold)
-        .count()
+/// 任意升级或新一次阵亡都开启短时高频监听窗口，覆盖 21 级/K/DA/Pentakill 等额外选卡与连续排队选卡。
+fn pick_activity_reason(
+    prev_level: u64,
+    level: u64,
+    was_dead: bool,
+    is_dead: bool,
+) -> Option<String> {
+    let leveled_up = level > prev_level && level > 0;
+    let died = is_dead && !was_dead;
+    match (leveled_up, died) {
+        (true, true) => Some(format!("升级 L{prev_level}→L{level}+阵亡")),
+        (true, false) => Some(format!("升级 L{prev_level}→L{level}")),
+        (false, true) => Some("阵亡".to_string()),
+        (false, false) => None,
+    }
 }
 
 /// 启动后台自动更新协程：启动时立即预热 OCR，3 秒后 + 每 6 小时轻量探测 latest.json 热更新。
@@ -154,19 +232,29 @@ pub fn spawn_background_tasks(app: AppHandle) {
     });
 }
 
-fn xcap_probe() -> Result<ProbeFrame, String> {
+fn xcap_probe(layout: Option<LayoutConfig>) -> Result<Option<ProbeFrame>, String> {
     let capturer = XcapFrameCapturer::new().map_err(|error| error.to_string())?;
     let frame = capturer
         .capture_with_area()
         .map_err(|error| error.to_string())?;
-    Ok(ProbeFrame {
+    if is_blank_frame(&frame.image) {
+        tracing::debug!("WGC 截到空白帧，跳过本轮识别");
+        return Ok(None);
+    }
+    Ok(Some(ProbeFrame {
         client_area: frame.client_area,
         image: frame.image,
-        band: None,
-    })
+        band: layout.map(|layout| ProbeBand {
+            layout,
+            origin_x: 0,
+            origin_y: 0,
+        }),
+        full_frame: true,
+    }))
 }
 
 /// 已学习布局时只截 GDI 标题带；未学习布局时仅在允许整帧探测（选卡活跃期/已有 HUD）才回退整帧。
+/// 有布局但标题带截取失败时，整帧仍附带原布局（origin 0,0），保证门禁与标题带 OCR 继续工作。
 pub(crate) fn capture_probe(
     layout_dir: &Path,
     allow_full_frame: bool,
@@ -175,11 +263,12 @@ pub(crate) fn capture_probe(
     let hwnd = find_lol_window().map_err(|error| error.to_string())?;
     let area = client_area_from_hwnd(hwnd).map_err(|error| error.to_string())?;
 
+    let mut loaded_layout: Option<LayoutConfig> = None;
     let layout_file = layout_path(layout_dir, area.width, area.height);
     if layout_file.is_file() {
         match LayoutConfig::load(&layout_file) {
             Ok(layout) => {
-                if let Some(band) = layout.band_bounds(area.width, area.height, BAND_MARGIN) {
+                if let Some(band) = layout.offer_band_bounds(area.width, area.height, BAND_MARGIN) {
                     let screen_x = area.screen_x + band.x as i32;
                     let screen_y = area.screen_y + band.y as i32;
                     match capture_screen_rect(screen_x, screen_y, band.width, band.height) {
@@ -188,10 +277,11 @@ pub(crate) fn capture_probe(
                                 client_area: area,
                                 image,
                                 band: Some(ProbeBand {
-                                    layout,
+                                    layout: layout.clone(),
                                     origin_x: band.x,
                                     origin_y: band.y,
                                 }),
+                                full_frame: false,
                             }));
                         }
                         Ok(_) => tracing::debug!("GDI 标题带截到空白帧，回退整窗截屏"),
@@ -200,6 +290,7 @@ pub(crate) fn capture_probe(
                         }
                     }
                 }
+                loaded_layout = Some(layout);
             }
             Err(error) => tracing::debug!("布局文件读取失败，回退整帧自动识别: {error}"),
         }
@@ -212,15 +303,20 @@ pub(crate) fn capture_probe(
         Ok(image) if !is_blank_frame(&image) => Ok(Some(ProbeFrame {
             client_area: area,
             image,
-            band: None,
+            band: loaded_layout.map(|layout| ProbeBand {
+                layout,
+                origin_x: 0,
+                origin_y: 0,
+            }),
+            full_frame: true,
         })),
         Ok(_) => {
             tracing::debug!("GDI 整帧截到空白帧，回退 WGC 截屏");
-            xcap_probe().map(Some)
+            xcap_probe(loaded_layout)
         }
         Err(error) => {
             tracing::debug!("GDI 整帧截屏失败，回退 WGC 截屏: {error}");
-            xcap_probe().map(Some)
+            xcap_probe(loaded_layout)
         }
     }
 }
@@ -312,17 +408,27 @@ async fn run_match_watcher(app: AppHandle) {
             watch.reset_match();
         }
 
-        let stage_count = pick_stage_count(context.level);
+        let activity_reason = pick_activity_reason(
+            watch.last_level,
+            context.level,
+            watch.was_dead,
+            context.is_dead,
+        );
+        if context.level > 0 {
+            watch.last_level = context.level;
+        }
+        watch.was_dead = context.is_dead;
         let now = Instant::now();
-        if stage_count > watch.last_stage_reached {
-            watch.last_stage_reached = stage_count;
+        if let Some(reason) = activity_reason {
             watch.active_until = Some(now + Duration::from_secs(ACTIVITY_WINDOW_SECS));
             watch.memo = None;
             watch.pending_combo = None;
             watch.backoff_until = None;
+            watch.reset_zero_match_backoff();
             tracing::debug!(
-                "检测到海克斯选卡阶段: level={} stage={stage_count}",
-                context.level
+                "开启选卡监听窗口: reason={reason} level={} dead={}",
+                context.level,
+                context.is_dead
             );
         }
 
@@ -339,6 +445,7 @@ async fn run_match_watcher(app: AppHandle) {
             watch.memo = None;
             watch.pending_combo = None;
             watch.backoff_until = None;
+            watch.reset_zero_match_backoff();
             watch.miss_streak = 0;
             tokio::time::sleep(Duration::from_millis(if watch.displayed.is_some() {
                 ACTIVE_POLL_MS
@@ -356,6 +463,7 @@ async fn run_match_watcher(app: AppHandle) {
             watch.memo = None;
             watch.pending_combo = None;
             watch.backoff_until = None;
+            watch.reset_zero_match_backoff();
             if watch.hud_hidden_by_focus {
                 let restore = find_lol_window()
                     .ok()
@@ -377,9 +485,12 @@ async fn run_match_watcher(app: AppHandle) {
         }
 
         let now = Instant::now();
-        if watch.backoff_until.is_some_and(|until| now < until) {
-            tokio::time::sleep(Duration::from_millis(HEARTBEAT_POLL_MS)).await;
-            continue;
+        if let Some(until) = watch.backoff_until {
+            if now < until {
+                tokio::time::sleep(until.duration_since(now)).await;
+                continue;
+            }
+            watch.backoff_until = None;
         }
         let active = watch.active_until.is_some_and(|until| now < until);
         let allow_full_frame = active || watch.displayed.is_some();
@@ -408,31 +519,116 @@ async fn run_match_watcher(app: AppHandle) {
             }
         };
 
-        let (fingerprint, gate_passed) = match probe.band.as_ref() {
-            Some(band) => {
-                let gate = slot_gate(
+        let full_frame = probe.full_frame;
+        let (fingerprint, gate, fingerprint_source, current_layout) = if full_frame {
+            let gate = probe.band.as_ref().map(|band| {
+                offer_gate(
                     &probe.image,
                     &band.layout,
                     band.origin_x,
                     band.origin_y,
                     probe.client_area.width,
                     probe.client_area.height,
-                );
-                (band_fingerprint(&probe.image), gate.passed)
-            }
-            None => (center_frame_signature(&probe.image), true),
+                )
+            });
+            let layout = probe.band.as_ref().map(|band| band.layout.clone());
+            (
+                center_frame_signature(&probe.image),
+                gate,
+                FingerprintSource::FullFrame,
+                layout,
+            )
+        } else if let Some(band) = probe.band.as_ref() {
+            let gate = offer_gate(
+                &probe.image,
+                &band.layout,
+                band.origin_x,
+                band.origin_y,
+                probe.client_area.width,
+                probe.client_area.height,
+            );
+            (
+                band_fingerprint(&probe.image),
+                Some(gate),
+                FingerprintSource::Band,
+                Some(band.layout.clone()),
+            )
+        } else {
+            (
+                center_frame_signature(&probe.image),
+                None,
+                FingerprintSource::FullFrame,
+                None,
+            )
         };
+        if let Some(gate) = gate {
+            if gate.active_slots > watch.last_gate_active_slots {
+                watch.reset_zero_match_backoff();
+            }
+            watch.last_gate_active_slots = gate.active_slots;
+        } else {
+            watch.last_gate_active_slots = 0;
+        }
+        // 无布局/无法门禁判断时 gate=None 不再视为通过，必须走带最小间隔的强制 OCR。
+        let gate_passed = gate.is_some_and(|gate| gate.passed);
+        let verifying_visible = watch.displayed.is_some() || watch.pending_combo.is_some();
 
         let now = Instant::now();
+        let pending_confirmation = watch.pending_combo.is_some();
+        let zero_backoff_active = !pending_confirmation
+            && watch
+                .zero_match_until
+                .is_some_and(|until| now < until);
+        let force_ocr = if gate_passed {
+            false
+        } else if pending_confirmation {
+            // 二次确认必须来自连续两次独立 OCR。
+            true
+        } else if full_frame {
+            let interval_ms = if active || watch.displayed.is_some() {
+                FULL_FRAME_OCR_ACTIVE_MS
+            } else {
+                FULL_FRAME_OCR_IDLE_MS
+            };
+            match watch.last_forced_ocr_at {
+                Some(at) => now.duration_since(at) >= Duration::from_millis(interval_ms),
+                None => true,
+            }
+        } else if watch.displayed.is_some() {
+            // 已显示 HUD 时门禁失败不能直接当成卡片消失（白色/银色卡可能门禁误判），
+            // 用指纹缓存保活，仅在画面变化后限频复核。
+            match watch.last_forced_ocr_at {
+                Some(at) => now.duration_since(at) >= Duration::from_millis(VISIBLE_RECHECK_MS),
+                None => true,
+            }
+        } else {
+            let interval_ms = if active {
+                FORCED_OCR_ACTIVE_MS
+            } else {
+                FORCED_OCR_IDLE_MS
+            };
+            match watch.last_forced_ocr_at {
+                Some(at) => now.duration_since(at) >= Duration::from_millis(interval_ms),
+                None => true,
+            }
+        };
+        let allow_gate_fast_path = gate_passed && !zero_backoff_active;
+        let expected_slot_count = gate
+            .filter(|gate| gate.passed && matches!(gate.slot_count, 3 | 4))
+            .map(|gate| gate.slot_count as usize);
         // 待确认组合时不复用缓存，保证二次确认来自两次独立 OCR。
-        let cached = if gate_passed && watch.pending_combo.is_none() {
+        let cached = if (allow_gate_fast_path || verifying_visible) && !pending_confirmation {
             watch
                 .memo
                 .as_ref()
                 .filter(|memo| {
-                    now.duration_since(memo.at) < Duration::from_millis(SIGNATURE_REUSE_MS)
-                        && fingerprint_diff(&memo.fingerprint, &fingerprint)
-                            <= FINGERPRINT_REUSE_DIFF
+                    memo.reusable(
+                        &fingerprint,
+                        fingerprint_source,
+                        current_layout.as_ref(),
+                        expected_slot_count,
+                        now,
+                    )
                 })
                 .map(|memo| memo.recognized.clone())
         } else {
@@ -458,9 +654,17 @@ async fn run_match_watcher(app: AppHandle) {
                 },
                 Err(error) => Attempt::Failed(format!("组装推荐失败: {error}")),
             }
-        } else if !gate_passed {
+        } else if !allow_gate_fast_path && !force_ocr {
             Attempt::Skipped
         } else {
+            if force_ocr {
+                watch.last_forced_ocr_at = Some(now);
+                tracing::debug!(
+                    "门禁未通过，执行兜底 OCR: gate={:?} active={}",
+                    gate,
+                    active
+                );
+            }
             let (rec_engine, det_engine) = match ensure_ocr_engines(&state).await {
                 Ok(engines) => engines,
                 Err(error) => {
@@ -479,12 +683,14 @@ async fn run_match_watcher(app: AppHandle) {
             let context_task = (*context).clone();
             let fallback_task = fallback_slots.clone();
             let band_task = probe.band.clone();
+            // 门禁胜出的槽位数优先，另一布局仍由 recognize_offer_band 回退尝试。
+            let preferred_slots = expected_slot_count.or(watch.preferred_slot_count);
             let image_task = probe.image.clone();
             let client_area = probe.client_area;
             let result = tokio::task::spawn_blocking(move || {
                 lower_current_thread_priority();
                 let recognized = match band_task {
-                    Some(band) => recognize_layout_band(
+                    Some(band) => recognize_offer_band(
                         rec_engine.as_ref(),
                         &image_task,
                         band.origin_x,
@@ -492,6 +698,8 @@ async fn run_match_watcher(app: AppHandle) {
                         client_area.width,
                         client_area.height,
                         &band.layout,
+                        &bundle_task,
+                        preferred_slots,
                     )
                     .map_err(|error| format!("标题带识卡失败: {error}"))?,
                     None => {
@@ -528,13 +736,13 @@ async fn run_match_watcher(app: AppHandle) {
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut ocr_fresh = false;
-        let (matched_count, full_ready, prepared) = match attempt {
-            Attempt::Skipped => (0usize, false, None),
+        let (full_ready, prepared) = match attempt {
+            Attempt::Skipped => (false, None),
             Attempt::Failed(error) => {
                 ocr_fresh = true;
                 watch.memo = None;
                 tracing::debug!("识卡失败: elapsed={elapsed_ms}ms {error}");
-                (0, false, None)
+                (false, None)
             }
             Attempt::Ready {
                 recognized,
@@ -546,20 +754,43 @@ async fn run_match_watcher(app: AppHandle) {
                     .iter()
                     .filter(|slot| slot.matched_name.is_some())
                     .count();
+                let slot_count = prepared.ocr_slots.len();
+                let required_matched = if slot_count == 4 { 3 } else { 2 };
+                let full = matches!(slot_count, 3 | 4)
+                    && matched >= required_matched
+                    && prepared.ranked.len() >= 2;
                 if !from_cache {
                     ocr_fresh = true;
-                    if matched >= 2 {
-                        watch.memo = Some(BandMemo {
-                            fingerprint,
-                            at: now,
-                            recognized: recognized.clone(),
-                        });
+                    if matched == 0 {
+                        watch.ocr_zero_match_streak =
+                            watch.ocr_zero_match_streak.saturating_add(1);
+                        let backoff_ms = if active {
+                            OCR_ZERO_MATCH_ACTIVE_MS
+                        } else {
+                            OCR_ZERO_MATCH_IDLE_MS
+                        };
+                        watch.zero_match_until = Some(now + Duration::from_millis(backoff_ms));
+                        tracing::debug!(
+                            "OCR 零匹配，提高退避: streak={} backoff={}ms",
+                            watch.ocr_zero_match_streak,
+                            backoff_ms
+                        );
                     } else {
-                        watch.memo = None;
+                        watch.reset_zero_match_backoff();
                     }
                 }
-                let full =
-                    prepared.ocr_slots.len() == 3 && matched == 3 && prepared.ranked.len() >= 2;
+                if full && !from_cache {
+                    watch.memo = Some(BandMemo {
+                        fingerprint,
+                        at: now,
+                        recognized: recognized.clone(),
+                        source: fingerprint_source,
+                        layout: current_layout.clone(),
+                        slot_count,
+                    });
+                } else if !full {
+                    watch.memo = None;
+                }
                 if !full {
                     tracing::debug!(
                         "识卡匹配不足: elapsed={elapsed_ms}ms matched={matched} slots={:?}",
@@ -569,9 +800,9 @@ async fn run_match_watcher(app: AppHandle) {
                             .map(|slot| (slot.slot, slot.raw_text.as_str(), slot.matched_name.as_deref()))
                             .collect::<Vec<_>>()
                     );
-                    (matched, false, None)
+                    (false, None)
                 } else {
-                    (matched, true, Some(prepared))
+                    (true, Some(prepared))
                 }
             }
         };
@@ -579,13 +810,16 @@ async fn run_match_watcher(app: AppHandle) {
         if let (true, Some(prepared)) = (full_ready, prepared) {
             watch.miss_streak = 0;
             watch.backoff_until = None;
+            watch.reset_zero_match_backoff();
             let same_combo = watch
                 .displayed
                 .as_ref()
                 .is_some_and(|selection| selection.combo_key == prepared.combo_key);
             if same_combo {
                 watch.pending_combo = None;
+                watch.suppress_disappear_inference = false;
                 watch.last_good_at = Some(Instant::now());
+                watch.preferred_slot_count = Some(prepared.ocr_slots.len());
                 if let Some(selection) = watch.displayed.as_mut() {
                     selection.client_area = probe.client_area;
                     selection.slot_rects = prepared.rects.clone();
@@ -607,15 +841,29 @@ async fn run_match_watcher(app: AppHandle) {
                     }
                     _ => {
                         watch.pending_combo = Some((prepared.combo_key.clone(), 1));
+                        watch.suppress_disappear_inference = true;
                         false
                     }
                 };
                 if confirmed {
-                    let slot_names = prepared
+                    watch.suppress_disappear_inference = false;
+                    let slot_count = prepared.ocr_slots.len();
+                    let slot_names: Vec<Option<String>> = prepared
                         .ocr_slots
                         .iter()
                         .map(|slot| slot.matched_name.clone())
                         .collect();
+                    let cursor = cursor_screen_pos();
+                    if let Some(previous) = watch.displayed.as_ref() {
+                        if let Some(inferred) = infer_pick_when_offer_replaced(
+                            previous,
+                            &slot_names,
+                            cursor.or(previous.last_cursor),
+                        ) {
+                            state.picked.lock().unwrap().mark(&inferred);
+                            tracing::debug!("新一组选卡出现，记录上一组选择: {inferred}");
+                        }
+                    }
                     let combo_key = prepared.combo_key.clone();
                     let ranked_count = prepared.ranked.len();
                     let next_selection = DisplayedSelection {
@@ -623,7 +871,8 @@ async fn run_match_watcher(app: AppHandle) {
                         slot_names,
                         slot_rects: prepared.rects.clone(),
                         client_area: probe.client_area,
-                        last_cursor: cursor_screen_pos(),
+                        last_cursor: cursor,
+                        shown_at: Instant::now(),
                     };
                     let picked_list = state.picked.lock().unwrap().list();
                     publish_cards_to_hud(
@@ -638,10 +887,11 @@ async fn run_match_watcher(app: AppHandle) {
                     );
                     watch.displayed = Some(next_selection);
                     watch.pending_combo = None;
+                    watch.preferred_slot_count = Some(slot_count);
                     watch.last_good_at = Some(Instant::now());
                     watch.hud_hidden_by_focus = false;
                     tracing::debug!(
-                        "发布 HUD: combo={combo_key} ranked={ranked_count} elapsed={elapsed_ms}ms"
+                        "发布 HUD: combo={combo_key} ranked={ranked_count} slots={slot_count} elapsed={elapsed_ms}ms"
                     );
                 } else if watch.displayed.is_some() {
                     watch.miss_streak = watch.miss_streak.saturating_add(1);
@@ -658,28 +908,50 @@ async fn run_match_watcher(app: AppHandle) {
                 .last_good_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_millis(HIDE_GRACE_MS));
             if watch.miss_streak >= HIDE_MISSES && grace_elapsed {
+                let skip_inference = watch.suppress_disappear_inference;
                 if let Some(previous) = watch.displayed.take() {
-                    tracing::debug!("三选一消失：隐藏 HUD combo={}", previous.combo_key);
-                    let cursor = cursor_screen_pos().or(previous.last_cursor);
-                    if let Some(inferred) = infer_picked_from_cursor(&previous, cursor) {
-                        if resolve_stat_shard(&inferred).is_none() {
+                    tracing::debug!("选卡界面消失：隐藏 HUD combo={}", previous.combo_key);
+                    if skip_inference {
+                        tracing::debug!(
+                            "pending_combo 未确认，跳过选卡消失点击推断 combo={}",
+                            previous.combo_key
+                        );
+                    } else {
+                        let cursor = cursor_screen_pos().or(previous.last_cursor);
+                        if let Some(inferred) = infer_picked_from_cursor(&previous, cursor) {
                             state.picked.lock().unwrap().mark(&inferred);
+                            tracing::debug!("选卡消失推断已选海克斯: {inferred}");
                         }
                     }
                 }
                 hide_hud(&app);
                 watch.clear_transient();
                 watch.hud_hidden_by_focus = false;
-                tokio::time::sleep(Duration::from_millis(NO_MATCH_BACKOFF_MS)).await;
+                let now = Instant::now();
+                // 选完后立即保留数秒快速窗口，捕获连续排队或额外奖励选卡。
+                watch.active_until = Some(now + Duration::from_millis(POST_PICK_FAST_MS));
+                watch.last_forced_ocr_at = Some(now);
+                watch.reset_zero_match_backoff();
+                tokio::time::sleep(Duration::from_millis(ACTIVE_POLL_MS)).await;
                 continue;
             }
             tokio::time::sleep(Duration::from_millis(ACTIVE_POLL_MS)).await;
             continue;
         }
 
-        if ocr_fresh && matched_count <= 1 {
-            watch.backoff_until =
-                Some(Instant::now() + Duration::from_millis(OCR_RETRY_BACKOFF_MS));
+        if ocr_fresh {
+            let backoff_ms = if watch.ocr_zero_match_streak > 0 {
+                if active {
+                    OCR_ZERO_MATCH_ACTIVE_MS
+                } else {
+                    OCR_ZERO_MATCH_IDLE_MS
+                }
+            } else if active {
+                OCR_RETRY_BACKOFF_MS
+            } else {
+                OCR_IDLE_BACKOFF_MS
+            };
+            watch.backoff_until = Some(Instant::now() + Duration::from_millis(backoff_ms));
             watch.memo = None;
         }
         let still_active = watch
@@ -694,7 +966,28 @@ async fn run_match_watcher(app: AppHandle) {
     }
 }
 
-/// 三选一消失瞬间，根据只读鼠标光标坐标推断玩家点击了左/中/右哪张海克斯卡片。
+/// 新一组候选与上一组完全不重叠且上一组已稳定显示、光标位于收紧后的卡片区域时，补记一次已选海克斯。
+fn infer_pick_when_offer_replaced(
+    previous: &DisplayedSelection,
+    next_names: &[Option<String>],
+    cursor: Option<(i32, i32)>,
+) -> Option<String> {
+    if previous.shown_at.elapsed() < Duration::from_millis(REPLACED_OFFER_MIN_STABLE_MS) {
+        return None;
+    }
+    let overlaps = previous.slot_names.iter().flatten().any(|old_name| {
+        next_names
+            .iter()
+            .flatten()
+            .any(|new_name| new_name == old_name)
+    });
+    if overlaps {
+        return None;
+    }
+    infer_picked_from_cursor(previous, cursor)
+}
+
+/// 选卡界面消失瞬间，根据只读鼠标光标坐标推断玩家点击了哪个海克斯卡片。
 fn infer_picked_from_cursor(
     sel: &DisplayedSelection,
     cursor: Option<(i32, i32)>,
@@ -714,7 +1007,7 @@ fn infer_picked_from_cursor(
         return None;
     }
 
-    // 卡片区域大致在标题框上下延伸范围（允许点到卡片下半部按钮）
+    // 卡片区域收窄到标题上方 10%H、下方 22%H，排除卡片下方刷新按钮区。
     let min_title_y = sel.slot_rects.iter().map(|r| r.y as i32).min().unwrap_or(0);
     let max_title_y = sel
         .slot_rects
@@ -722,17 +1015,40 @@ fn infer_picked_from_cursor(
         .map(|r| (r.y + r.height) as i32)
         .max()
         .unwrap_or(area.height as i32);
-    let band_top = min_title_y - (area.height as f64 * 0.20) as i32;
-    let band_bottom = max_title_y + (area.height as f64 * 0.36) as i32;
+    let band_top = min_title_y - (area.height as f64 * CURSOR_ABOVE_TITLE_FRACTION) as i32;
+    let band_bottom = max_title_y + (area.height as f64 * CURSOR_BELOW_TITLE_FRACTION) as i32;
     if rel_y < band_top || rel_y > band_bottom {
         return None;
     }
 
+    let mut centers: Vec<(usize, i32)> = sel
+        .slot_rects
+        .iter()
+        .enumerate()
+        .map(|(idx, rect)| {
+            (
+                idx,
+                rect.x as i32 + (rect.width as i32) / 2,
+            )
+        })
+        .collect();
+    centers.sort_by_key(|&(_, cx)| cx);
+    let min_center_gap = centers
+        .windows(2)
+        .map(|pair| (pair[1].1 - pair[0].1).max(0))
+        .filter(|gap| *gap > 0)
+        .min();
+
     let mut best_idx: Option<(usize, i32)> = None;
-    let max_x_dist = (area.width as f64 * 0.18) as i32;
     for (idx, rect) in sel.slot_rects.iter().enumerate() {
         let cx = rect.x as i32 + (rect.width as i32) / 2;
         let dist = (rel_x - cx).abs();
+        // 横向限制在槽位宽度附近，且不超过相邻槽半间距，避免点到刷新按钮中间时误判中间卡。
+        let slot_limit = (rect.width as f64 * CURSOR_SLOT_X_RATIO).max(12.0);
+        let max_x_dist = match min_center_gap {
+            Some(gap) => slot_limit.min(gap as f64 / 2.0),
+            None => slot_limit,
+        } as i32;
         if dist <= max_x_dist && best_idx.is_none_or(|(_, prev)| dist < prev) {
             best_idx = Some((idx, dist));
         }
@@ -771,6 +1087,7 @@ mod tests {
                 window_height: 1080,
             },
             last_cursor: None,
+            shown_at: Instant::now(),
         };
         assert_eq!(
             infer_picked_from_cursor(&sel, Some((950, 560))).as_deref(),
@@ -782,16 +1099,178 @@ mod tests {
         );
         // 鼠标在角落时不误猜
         assert_eq!(infer_picked_from_cursor(&sel, Some((40, 40))), None);
+        // 卡片下方刷新按钮区域（标题下方 > 0.22H）不推断为中间卡
+        assert_eq!(infer_picked_from_cursor(&sel, Some((960, 760))), None);
+        // 横向超出槽位附近区域时不推断
+        assert_eq!(infer_picked_from_cursor(&sel, Some((200, 540))), None);
     }
 
     #[test]
-    fn picks_stage_count_from_level_thresholds() {
-        assert_eq!(pick_stage_count(0), 0);
-        assert_eq!(pick_stage_count(2), 0);
-        assert_eq!(pick_stage_count(3), 1);
-        assert_eq!(pick_stage_count(7), 2);
-        assert_eq!(pick_stage_count(11), 3);
-        assert_eq!(pick_stage_count(15), 4);
-        assert_eq!(pick_stage_count(18), 4);
+    fn activity_window_triggers_on_any_level_up_or_new_death() {
+        assert_eq!(pick_activity_reason(0, 0, false, false), None);
+        assert_eq!(
+            pick_activity_reason(0, 3, false, false).as_deref(),
+            Some("升级 L0→L3")
+        );
+        assert_eq!(pick_activity_reason(15, 15, false, false), None);
+        assert_eq!(
+            pick_activity_reason(15, 16, false, false).as_deref(),
+            Some("升级 L15→L16")
+        );
+        assert_eq!(
+            pick_activity_reason(21, 21, false, true).as_deref(),
+            Some("阵亡")
+        );
+        assert_eq!(pick_activity_reason(21, 21, true, true), None);
+        assert_eq!(
+            pick_activity_reason(18, 21, false, true).as_deref(),
+            Some("升级 L18→L21+阵亡")
+        );
+    }
+
+    #[test]
+    fn replacement_offer_infers_previous_pick_only_when_names_disjoint() {
+        let sel = DisplayedSelection {
+            combo_key: "test".to_string(),
+            slot_names: vec![
+                Some("无限循环往复".to_string()),
+                Some("珠光护手".to_string()),
+                Some("尤里卡".to_string()),
+                Some("小丑学院".to_string()),
+            ],
+            slot_rects: vec![
+                PixelRect { x: 240, y: 460, width: 320, height: 48 },
+                PixelRect { x: 640, y: 460, width: 320, height: 48 },
+                PixelRect { x: 1040, y: 460, width: 320, height: 48 },
+                PixelRect { x: 1440, y: 460, width: 320, height: 48 },
+            ],
+            client_area: ClientArea {
+                screen_x: 0,
+                screen_y: 0,
+                width: 1920,
+                height: 1080,
+                window_x: 0,
+                window_y: 0,
+                window_width: 1920,
+                window_height: 1080,
+            },
+            last_cursor: None,
+            shown_at: Instant::now()
+                .checked_sub(Duration::from_millis(REPLACED_OFFER_MIN_STABLE_MS + 200))
+                .expect("instant subtraction"),
+        };
+        assert_eq!(
+            infer_picked_from_cursor(&sel, Some((1600, 560))).as_deref(),
+            Some("小丑学院")
+        );
+        // 重随保留了部分旧卡：不能当成已选。
+        let rerolled = vec![
+            None,
+            Some("珠光护手".to_string()),
+            Some("其它甲".to_string()),
+            Some("其它乙".to_string()),
+        ];
+        assert_eq!(
+            infer_pick_when_offer_replaced(&sel, &rerolled, Some((1600, 560))),
+            None
+        );
+        // 连续弹出全新一组：用光标位置补记上一组选择。
+        let replaced = vec![
+            Some("其它甲".to_string()),
+            Some("其它乙".to_string()),
+            Some("其它丙".to_string()),
+            Some("其它丁".to_string()),
+        ];
+        assert_eq!(
+            infer_pick_when_offer_replaced(&sel, &replaced, Some((1600, 560))).as_deref(),
+            Some("小丑学院")
+        );
+
+        // 刚出现不足稳定时长的上一组即使全不重叠也不补记（防止快速重随误记）。
+        let mut recent = sel.clone();
+        recent.shown_at = Instant::now();
+        assert_eq!(
+            infer_pick_when_offer_replaced(&recent, &replaced, Some((1600, 560))),
+            None
+        );
+        // 光标落在卡片下方刷新区域时也不补记。
+        assert_eq!(
+            infer_pick_when_offer_replaced(&sel, &replaced, Some((1600, 820))),
+            None
+        );
+    }
+
+    #[test]
+    fn band_memo_reuses_only_same_source_layout_slots_and_similar_frame() {
+        let layout = LayoutConfig::default();
+        let four = layout.with_slot_count(4).expect("four slots");
+        let now = Instant::now();
+        let base = [80u8; 64];
+        let memo = BandMemo {
+            fingerprint: base,
+            at: now,
+            recognized: vec![RecognizedSlot {
+                slot: 0,
+                text: "珠光护手".to_string(),
+                confidence: 0.9,
+                rect: PixelRect { x: 0, y: 0, width: 10, height: 10 },
+            }],
+            source: FingerprintSource::Band,
+            layout: Some(layout.clone()),
+            slot_count: 3,
+        };
+        assert!(memo.reusable(
+            &base,
+            FingerprintSource::Band,
+            Some(&layout),
+            Some(3),
+            now
+        ));
+        let mut slight = base;
+        slight[0] = 82;
+        assert!(memo.reusable(
+            &slight,
+            FingerprintSource::Band,
+            Some(&layout),
+            Some(3),
+            now
+        ));
+        assert!(!memo.reusable(
+            &base,
+            FingerprintSource::FullFrame,
+            Some(&layout),
+            Some(3),
+            now
+        ));
+        assert!(!memo.reusable(
+            &base,
+            FingerprintSource::Band,
+            Some(&layout),
+            Some(4),
+            now
+        ));
+        assert!(!memo.reusable(
+            &base,
+            FingerprintSource::Band,
+            Some(&four),
+            Some(3),
+            now
+        ));
+        let changed = [200u8; 64];
+        assert!(!memo.reusable(
+            &changed,
+            FingerprintSource::Band,
+            Some(&layout),
+            Some(3),
+            now
+        ));
+        let expired = now + Duration::from_millis(SIGNATURE_REUSE_MS + 1);
+        assert!(!memo.reusable(
+            &base,
+            FingerprintSource::Band,
+            Some(&layout),
+            Some(3),
+            expired
+        ));
     }
 }

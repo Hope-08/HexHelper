@@ -2,7 +2,6 @@ pub mod advice;
 pub mod data;
 pub mod llm;
 pub mod ranker;
-pub mod shards;
 
 #[cfg(test)]
 mod test_support;
@@ -25,7 +24,4 @@ pub use ranker::{
     name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero,
     wilson_95, wilson_lower_bound, CandidateScore, RankerError, ResolvedAugment, ResolvedHero,
     Tag,
-};
-pub use shards::{
-    resolve_stat_shard, ResolvedStatShard, StatShardInfo, STAT_SHARDS, STAT_SHARD_RARITY,
 };

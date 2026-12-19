@@ -20,32 +20,31 @@ function normalizeName(name: string): string {
   return name.replace(/\s+/g, "").toLowerCase();
 }
 
-function isShardSelection(fast: FastLayerPayload): boolean {
-  return (
-    fast.ranked.length > 0 &&
-    fast.ranked.every((item) => item.augment_id.startsWith("shard:"))
-  );
-}
-
 function findRankedByName(
   fast: FastLayerPayload,
   name: string,
 ): CandidateScore | null {
   const target = normalizeName(name);
   if (!target) return null;
-  return (
-    fast.ranked.find((item) => {
-      const candidate = normalizeName(item.augment_name);
-      return (
-        candidate === target ||
-        candidate.includes(target) ||
-        target.includes(candidate)
-      );
-    }) ?? null
+  // 先精确归一化匹配，避免“循环往复 / 无限循环往复”这类包含关系高亮错卡。
+  const exact = fast.ranked.find(
+    (item) => normalizeName(item.augment_name) === target,
   );
+  if (exact) return exact;
+  let best: { item: CandidateScore; distance: number } | null = null;
+  for (const item of fast.ranked) {
+    const candidate = normalizeName(item.augment_name);
+    if (!candidate.includes(target) && !target.includes(candidate)) continue;
+    const distance = Math.abs(candidate.length - target.length);
+    if (!best || distance < best.distance) {
+      best = { item, distance };
+    }
+  }
+  return best?.item ?? null;
 }
 
-function alignThreeSlots(fast: FastLayerPayload): Array<CandidateScore | null> {
+function alignSlots(fast: FastLayerPayload): Array<CandidateScore | null> {
+  const slotCount = Math.min(4, Math.max(3, fast.ocr_slots.length));
   const byId = new Map<string, CandidateScore>();
   const byName = new Map<string, CandidateScore>();
   for (const item of fast.ranked) {
@@ -54,7 +53,7 @@ function alignThreeSlots(fast: FastLayerPayload): Array<CandidateScore | null> {
   }
   const used = new Set<string>();
   const slots: Array<CandidateScore | null> = [];
-  for (let i = 0; i < Math.min(3, fast.ocr_slots.length); i += 1) {
+  for (let i = 0; i < Math.min(slotCount, fast.ocr_slots.length); i += 1) {
     const raw = fast.ocr_slots[i];
     const matched =
       (raw.matched_id ? byId.get(raw.matched_id) : undefined) ??
@@ -63,7 +62,7 @@ function alignThreeSlots(fast: FastLayerPayload): Array<CandidateScore | null> {
     if (matched) used.add(matched.augment_id);
     slots.push(matched);
   }
-  while (slots.length < 3) {
+  while (slots.length < slotCount) {
     const rest = fast.ranked.find((item) => !used.has(item.augment_id)) ?? null;
     if (rest) used.add(rest.augment_id);
     slots.push(rest);
@@ -79,7 +78,6 @@ function resolveHeroCandidateId(
     const hit = findRankedByName(fast, smart.advice.pick);
     if (hit) return hit.augment_id;
   }
-  if (isShardSelection(fast)) return null;
   return fast.ranked[0]?.augment_id ?? null;
 }
 
@@ -117,9 +115,7 @@ function buildSummaryHtml(
   const pickName = fallback?.pick ?? fast.ranked[0]?.augment_name ?? "";
   const badge = fallback?.should_reroll
     ? `<span class="sum-pill is-reroll">建议刷新</span>`
-    : isShardSelection(fast)
-      ? `<span class="sum-pill is-local">属性碎片</span>`
-      : `<span class="sum-pill is-local">大数据推荐${pickName ? ` · ${esc(pickName)}` : ""}</span>`;
+    : `<span class="sum-pill is-local">大数据推荐${pickName ? ` · ${esc(pickName)}` : ""}</span>`;
   const text = fallback
     ? `<span class="sum-v">${esc(fallback.headline)}</span>${
         fallback.detail
@@ -141,7 +137,7 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
   let fast: FastLayerPayload | null = null;
   let smart: SmartLayerPayload | null = null;
   let smartPending = false;
-  let prevSlotIds: Array<string | null> = [null, null, null];
+  let prevSlotIds: Array<string | null> = [];
   let visible = false;
 
   root.innerHTML = `
@@ -165,17 +161,36 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   const scalerEl = root.querySelector<HTMLDivElement>("#hud-scaler")!;
   const shellEl = root.querySelector<HTMLDivElement>("#holo-shell")!;
+  const chassisEl = root.querySelector<SVGSVGElement>(".chassis-chrome")!;
   const gridEl = root.querySelector<HTMLDivElement>("#holo-grid")!;
   const divGlowEl = root.querySelector<HTMLSpanElement>("#div-glow")!;
   const summaryEl = root.querySelector<HTMLElement>("#hud-summary")!;
 
   const HUD_BASE_WIDTH = 1080;
   const HUD_BASE_HEIGHT = 114;
+  let chassisWidth = HUD_BASE_WIDTH;
   function fitViewport(): void {
     const scale = Math.min(
       window.innerWidth / HUD_BASE_WIDTH,
       window.innerHeight / HUD_BASE_HEIGHT,
     );
+    if (!Number.isFinite(scale) || scale <= 0) return;
+    // 四选一时窗口按卡片节距横向加宽；保持高度缩放不变，画板宽度随窗口比例展开。
+    const canvasWidth = Math.max(HUD_BASE_WIDTH, window.innerWidth / scale);
+    scalerEl.style.width = `${canvasWidth}px`;
+    shellEl.style.width = `${canvasWidth}px`;
+    // 画板宽度按整像素比较，避免 resize 的微小浮点抖动反复重建 chassis SVG。
+    const roundedWidth = Math.round(canvasWidth);
+    if (roundedWidth !== chassisWidth) {
+      chassisWidth = roundedWidth;
+      chassisEl.setAttribute("viewBox", `0 0 ${roundedWidth} 114`);
+      chassisEl.innerHTML = `
+        <path d="M 11 1 L ${roundedWidth - 10} 1 L ${roundedWidth - 1} 10 L ${roundedWidth - 1} 104 L ${roundedWidth - 10} 113 L 10 113 L 1 104 L 1 11 Z"
+              fill="none" stroke="rgba(226,232,240,0.14)" stroke-width="1"/>
+        <path d="M 1 38 L 1 11 L 11 1 L 124 1"
+              fill="none" stroke="rgba(241,245,249,0.54)" stroke-width="1.5"/>
+      `;
+    }
     scalerEl.style.transform = `scale(${scale})`;
   }
   fitViewport();
@@ -189,8 +204,12 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
         ? smart.advice?.should_reroll
         : fast.local_summary?.should_reroll,
     );
-    const slots = alignThreeSlots(fast);
+    const slots = alignSlots(fast);
+    const slotCount = slots.length;
+    const cellPct = 100 / slotCount;
     let heroSlotIndex = 0;
+    shellEl.dataset.slots = String(slotCount);
+    gridEl.style.setProperty("--slot-count", String(slotCount));
 
     gridEl.innerHTML = slots
       .map((cand, index) => {
@@ -210,29 +229,21 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
           `;
         }
 
-        const isShard = cand.augment_id.startsWith("shard:");
-        const isHero =
-          cand.augment_id === heroId && (cand.all_games > 0 || isShard);
+        const isHero = cand.augment_id === heroId;
         if (isHero) heroSlotIndex = index;
         const tier = computeTier(cand.all_wilson, fast!.hero.win_rate, cand.all_games);
-        const rankText = isShard
-          ? isHero
-            ? "首推 · 属性碎片"
-            : "属性碎片"
-          : isHero
-            ? isReroll
-              ? `${tier.label} · 相对最稳`
-              : `${tier.label} · 首推`
-            : tier.label;
+        const rankText = isHero
+          ? isReroll
+            ? `${tier.label} · 相对最稳`
+            : `${tier.label} · 首推`
+          : tier.label;
 
-        const subLine = isShard
-          ? [cand.augment_name, cand.description].filter(Boolean).join(" · ")
-          : [
-              cand.top_games > 0 ? `高分 ${pct(cand.top_wilson)}` : "",
-              formatCompactGames(cand.all_games),
-            ]
-              .filter(Boolean)
-              .join(" · ");
+        const subLine = [
+          cand.top_games > 0 ? `高分 ${pct(cand.top_wilson)}` : "",
+          formatCompactGames(cand.all_games),
+        ]
+          .filter(Boolean)
+          .join(" · ");
 
         const topRow = isHero
           ? `<div class="card-top-slot is-hero-slot">
@@ -251,15 +262,16 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
                 </div>
                 <div class="card-sub">${esc(subLine || "暂无样本")}</div>
               </div>
-              <div class="card-wr${isShard ? " shard-wr" : ""}">${isShard ? "属性" : cand.all_games > 0 ? pct(cand.all_wilson) : "--"}</div>
+              <div class="card-wr">${cand.all_games > 0 ? pct(cand.all_wilson) : "--"}</div>
             </div>
           </article>
         `;
       })
       .join("");
 
-    // 让中间分界线的发光段精准对齐到当前首推卡正下方（左 0% / 中 33.8% / 右 67.6%）
-    divGlowEl.style.left = `${heroSlotIndex * 33.8}%`;
+    // 让中间分界线的发光段精准对齐到当前首推卡正下方（3 卡与 4 卡共用同一套比例）
+    divGlowEl.style.width = `${cellPct * 0.972}%`;
+    divGlowEl.style.left = `${heroSlotIndex * cellPct + cellPct * 0.014}%`;
   }
 
   function renderSummary(): void {
@@ -271,7 +283,7 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
     const payload = event.payload;
     fitViewport();
 
-    const nextSlots = alignThreeSlots(payload);
+    const nextSlots = alignSlots(payload);
     const nextIds = nextSlots.map((item) => item?.augment_id ?? null);
     const wasVisible = visible && fast !== null;
     const changedMask = nextIds.map((id, idx) => wasVisible && id !== prevSlotIds[idx]);
@@ -300,7 +312,7 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
       smartPending = false;
       const nextHero = resolveHeroCandidateId(fast, smart);
       if (prevHero !== nextHero) {
-        renderSlots([false, false, false]);
+        renderSlots([]);
       }
       renderSummary();
     }
@@ -308,8 +320,27 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   await listen<void>(eventNames.hudHide, () => {
     visible = false;
+    // 自动隐藏代表本轮选卡结束，清空缓存内容，避免之后按 F10 重新显示旧卡片。
+    fast = null;
+    smart = null;
+    smartPending = false;
+    prevSlotIds = [];
     shellEl.classList.remove("is-visible");
     shellEl.classList.add("is-hiding");
+  });
+
+  await listen<void>(eventNames.hudShow, () => {
+    // 已有 fast 数据则直接恢复显示；尚未收到数据时保持等待下一次 hud-fast。
+    if (!fast) return;
+    shellEl.classList.remove("is-hiding");
+    if (!visible) {
+      shellEl.classList.remove("is-visible");
+      void shellEl.offsetWidth;
+      shellEl.classList.add("is-visible");
+      visible = true;
+    } else {
+      shellEl.classList.add("is-visible");
+    }
   });
 
   await listen<HudThemePayload>(eventNames.hudTheme, (event) => {

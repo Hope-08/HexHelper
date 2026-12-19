@@ -141,7 +141,7 @@ HexHelper/
 - **零密钥 / 超时静默降级**：未填写 API Key、关闭 AI 建议或模型超时时，前端无缝展示本地大数据统计摘要（`build_local_summary`），不弹报错打断选卡。
 
 #### 防幻觉输入与极简 JSON 输出
-- 输入只传结构化上下文（控制 <= 900 tokens）：当前英雄基础信息与三件套、已选海克斯精确原文、3 张候选卡精确原文 + Wilson 胜率/场次/警告标记、敌方 5 英雄列表（若有）。
+- 输入只传结构化上下文（控制 <= 900 tokens）：当前英雄基础信息与三件套、已选海克斯精确原文、3/4 张候选卡精确原文 + Wilson 胜率/场次/警告标记、敌方 5 英雄列表（若有）。
 - 强制要求模型返回纯 JSON（支持容错剥离 ```json 围栏），中文字段总计 <= 120 字：
 ```json
 {
@@ -160,8 +160,8 @@ HexHelper/
   - `y = H / 2.0 + dy_norm * H`
   - `w = w_norm * H`, `h = h_norm * H`
 - 支持按分辨率保存覆盖配置 `%APPDATA%\HexHelper\layout\layout_{W}x{H}.json`（首次启动自动迁移便携目录旧的 `data/layout_*.json`），缺失时回退默认比例。
-- **外部截屏与零校准本地 `det + rec` OCR**：已学习布局时仅用 GDI BitBlt 截取标题带，失败或空白时回退整帧（GDI 失败再回退 WGC）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位三张海克斯卡标题并按分辨率自学习缓存布局，彻底无需用户手工画红框校准。属性碎片（属性锻造器）通过独立卡名词表识别，不依赖胜率库，展示卡名与效果并交由 AI 分析。
-- **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、标题带槽位门禁（亮/暗比例与上下边缘留白，过滤普通战斗画面与计分板）、等级阶段仅开启短时高频窗口 + 全程低成本心跳、二次确认与选卡框消失瞬间的只读鼠标坐标推断已选海克斯。
+- **外部截屏与零校准本地 `det + rec` OCR**：已学习布局时仅用 GDI BitBlt 截取覆盖 3/4 槽候选的标题带，失败或空白时回退整帧（GDI 失败再回退 WGC）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位 3/4 张海克斯卡标题并按分辨率自学习缓存布局，支持三选一与 Maestro Jhin 四选一布局按槽位中心距互相推导、失败槽位 OCR 双极性重试并按知识库匹配度在正反色候选中择优，彻底无需用户手工画红框校准。
+- **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、标题带双极性对比度门禁（以槽位中位亮度为基准兼容银/金/棱彩亮底暗字，拒绝计分板横贯边缘行，过滤普通战斗画面）、任意升级/阵亡/选卡结束后开启短时高频监听窗口 + 全程低成本心跳 + 限频强制 OCR 兜底、3/4 槽布局自动回退、二次确认与选卡界面消失/换组瞬间的只读鼠标坐标推断已选海克斯；支持 21 级、K/DA 集卡、Pentakill 等额外选卡与连续排队选卡。
 - **模糊匹配**：OCR 输出字符串去除空白/标点后，通过编辑距离与包含度匹配 `knowledge_bundle.json` 中候选集合，输出置信度。
 - **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 基于 Trait 抽象，支持通过 `hex-cli replay` 从 `fixtures/` 加载本地 PNG + `allgamedata_sample.json`，开发机不开 LOL 即可端到端调试与测试。
 
@@ -189,8 +189,9 @@ HexHelper/
   1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键，完成首批 Tauri v2 悬浮窗、5 协议设置页与绿色便携打包闭环。
   2. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。
 
-### M4（HexHelper 0.1.1）：双窗口架构 + 零校准自动守望 + 源计划机甲主控台
+### M4（HexHelper 0.1.2）：双窗口架构 + 零校准自动守望 + 源计划机甲主控台
+- **0.1.2 变更**：移除属性碎片识别；3/4 选一布局推导与四卡 HUD 动态宽度/居中；双极性门禁与正反色 OCR 候选择优；任意升级/阵亡/选后快速窗口覆盖连续与额外选卡；移除常驻 CSS 动画降低空闲 GPU 占用；F10 手动隐藏与 HUD 显隐状态修复。
 - **双窗口 + 系统托盘 + 单实例**：拆分为独立的 `main` 桌面主控台（1080p 基准 `780×622`，启动时按显示器逻辑高度 / 1080 等比缩放并居中，缩放系数夹紧在 `1.0–2.0`（1080p 及以下保持 `780×622` 原尺寸，2K/4K 等比放大）；跨显示器移动或 DPI 变化时在拖动停止 180ms 后按新显示器重新缩放并夹紧在屏幕内，固定尺寸不可拖拽；无边框自定义标题栏，点 × 缩进系统托盘，Named Mutex 防双开）与 `hud` 局内悬浮条（永久 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED`，永不抢焦点、取消 `F9` 穿透热键，仅保留手动强刷识卡与紧急显隐 2 个兜底热键）。
-- **窗口 A（`1080×114` 局内全息顶条）**：1080p 基准定位 `(420, 70)`，底边 `184px` 避开游戏三张海克斯卡顶边与顶部倒计时，按 `s = clientH / 1080` 等比缩放适配 1080p / 2K / 21:9 / 4K 与 Windows DPI；保留 45° 银边切角、`HERO PICK` 星爆激光束、单主角 `S · 首推` 与底栏单行 AI/大数据结论；底板为约 72% 不透明的磨砂玻璃（`backdrop-filter`）叠极淡微网格，三张子卡与 `AI 首推` 胶囊统一为 45° 斜切，不叠加背景图以免干扰游戏画面。
+- **窗口 A（`1080×114` 局内全息顶条）**：1080p 基准定位 `(420, 70)`，底边 `184px` 避开游戏 3/4 张海克斯卡顶边与顶部倒计时，按 `s = clientH / 1080` 等比缩放适配 1080p / 2K / 21:9 / 4K 与 Windows DPI；保留 45° 银边切角、`HERO PICK` 星爆激光束、单主角 `S · 首推` 与底栏单行 AI/大数据结论；底板为约 72% 不透明的磨砂玻璃（`backdrop-filter`）叠极淡微网格，3/4 张子卡与 `AI 首推` 胶囊统一为 45° 斜切，不叠加背景图以免干扰游戏画面。
 - **窗口 B（1080p 基准 `780×622` 源计划机甲主控台）**：按当前显示器逻辑高度等比缩放（前端 `780×622` 画板 `transform: scale`，跨屏/DPI 变化后自动重算），2K/4K 等比放大、1080p 及以下保持缩放 `1` 以原生清晰渲染；移除红框校准页、离线回放页、已选海克斯编辑器、OCR 下载按钮与 AI 高级滑块/多方案标签；内嵌三套官方源计划原画（**源计划：净化** 薇恩霓虹紫 / **源计划：林** 易橙红 / **源计划：联合** 艾希冰青蓝），支持 `appearance: base-select` 暗黑原生下拉、原生协议名与纯 `reasoning_effort` 参数值，以及按「协议 → 地址 → 密钥 → 模型下拉」流程排列的 5 协议 `/models` 拉取与过滤。
-- **验收标准**：`pnpm --dir apps/overlay build`、`cargo test --workspace`（74/74 通过）、Release 构建与 `scripts/package-portable.ps1`（预置 `det+rec+dict` 与初始 `knowledge_bundle.json`，不含 `config.local.json` / `config.json`）全部通过。
+- **验收标准**：`pnpm --dir apps/overlay build`、`cargo test --workspace` 全部通过、Release 构建与 `scripts/package-portable.ps1`（预置 `det+rec+dict` 与初始 `knowledge_bundle.json`，不含 `config.local.json` / `config.json`）全部通过。

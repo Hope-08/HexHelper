@@ -22,17 +22,6 @@ pub fn build_local_summary(
     ranked: &[CandidateScore],
 ) -> Option<LocalFallbackSummary> {
     let best = ranked.first()?;
-    if ranked
-        .iter()
-        .all(|candidate| candidate.augment_id.starts_with("shard:"))
-    {
-        return Some(LocalFallbackSummary {
-            pick: String::new(),
-            should_reroll: false,
-            headline: "属性碎片三选一 · 暂无胜率样本".to_string(),
-            detail: "请结合英雄属性与卡面效果选择".to_string(),
-        });
-    }
     let with_samples: Vec<&CandidateScore> =
         ranked.iter().filter(|item| item.all_games > 0).collect();
     let all_traps = !with_samples.is_empty()
@@ -61,7 +50,7 @@ pub fn build_local_summary(
         .unwrap_or_default();
 
     let headline = if all_traps {
-        format!("三张胜率均偏低，建议刷新换一批 · 相对最稳【{}】", best.augment_name)
+        format!("候选胜率均偏低，建议刷新换一批 · 相对最稳【{}】", best.augment_name)
     } else if best.tags.contains(&Tag::HighEloGem) {
         format!("推荐【{}】· 高分局表现亮眼，{delta_text}", best.augment_name)
     } else if best.all_games == 0 {

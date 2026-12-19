@@ -26,6 +26,8 @@ pub struct AppState {
     pub picked: Arc<Mutex<PickedTracker>>,
     pub ai_cache: Arc<Mutex<HashMap<String, AdviceResponse>>>,
     pub auto_detect: Arc<AtomicBool>,
+    /// 用户通过 F10 手动隐藏 HUD 时置 true，自动定位/发布路径不得自动重新显示窗口。
+    pub hud_manual_hidden: Arc<AtomicBool>,
     pub watcher_status: Arc<Mutex<WatcherStatusPayload>>,
     pub hud_theme: Arc<Mutex<String>>,
     pub preview_seq: Arc<AtomicU64>,
@@ -73,6 +75,7 @@ impl AppState {
             picked: Arc::new(Mutex::new(PickedTracker::default())),
             ai_cache: Arc::new(Mutex::new(HashMap::new())),
             auto_detect: Arc::new(AtomicBool::new(auto_detect)),
+            hud_manual_hidden: Arc::new(AtomicBool::new(false)),
             watcher_status: Arc::new(Mutex::new(initial_status)),
             hud_theme: Arc::new(Mutex::new("eclipse".to_string())),
             preview_seq: Arc::new(AtomicU64::new(0)),

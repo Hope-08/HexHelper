@@ -16,7 +16,7 @@ const SAMPLE_ALLGAMEDATA: &str = r#"{
         "summonerName": "HexTester"
     },
     "allPlayers": [
-        {"championName": "拉克丝", "isBot": false, "riotId": "HexTester#6886", "summonerName": "HexTester", "team": "ORDER"},
+        {"championName": "拉克丝", "isBot": false, "isDead": true, "riotId": "HexTester#6886", "summonerName": "HexTester", "team": "ORDER"},
         {"championName": "盖伦", "isBot": false, "riotId": "P2#0001", "summonerName": "P2", "team": "ORDER"},
         {"championName": "艾希", "isBot": false, "riotId": "P3#0001", "summonerName": "P3", "team": "ORDER"},
         {"championName": "布隆", "isBot": false, "riotId": "P4#0001", "summonerName": "P4", "team": "ORDER"},
@@ -49,6 +49,7 @@ async fn live_client_gets_allgamedata_and_parses_context() {
     assert_eq!(context.source, "live_client");
     assert_eq!(context.phase, "InProgress");
     assert_eq!(context.level, 11);
+    assert!(context.is_dead);
     assert_eq!(context.hero.as_deref(), Some("拉克丝"));
     assert_eq!(
         context.enemies,

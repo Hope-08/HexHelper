@@ -127,7 +127,7 @@ fn draw_text_block(
     }
 }
 
-/// 使用 Windows 系统自带中文字体渲染海克斯三选一模拟截图（与布局使用同一套中心锚点坐标）。
+/// 使用 Windows 系统自带中文字体渲染海克斯 3/4 选一模拟截图（与布局使用同一套中心锚点坐标）。
 pub fn render_augment_screenshot(
     width: u32,
     height: u32,
@@ -138,12 +138,22 @@ pub fn render_augment_screenshot(
     let font = load_windows_chinese_font()?;
     let mut image = RgbaImage::from_pixel(width, height, Rgba([12, 18, 28, 255]));
     let h = height as f32;
+    let slot_count = layout.slots.len();
+    let title = if slot_count == 4 {
+        "海克斯强化 · 四选一"
+    } else {
+        "海克斯强化 · 三选一"
+    };
+    let key_hint = (1..=slot_count)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(" / ");
 
     // 顶部标题与底部提示，贴近游戏内海克斯选择界面。
     draw_text_block(
         &mut image,
         &font,
-        "海克斯强化 · 三选一",
+        title,
         0.0,
         h * 0.08,
         width as f32,
@@ -156,7 +166,7 @@ pub fn render_augment_screenshot(
     draw_text_block(
         &mut image,
         &font,
-        "按 1 / 2 / 3 或点击卡牌选择",
+        &format!("按 {key_hint} 或点击卡牌选择"),
         0.0,
         h * 0.86,
         width as f32,
@@ -209,7 +219,7 @@ pub fn render_augment_screenshot(
         );
 
         let description = SAMPLE_AUGMENT_DESCRIPTIONS
-            .get(index)
+            .get(index % SAMPLE_AUGMENT_DESCRIPTIONS.len())
             .copied()
             .unwrap_or("");
         let desc_x = card_x0 as f32 + card_width * 0.08;
@@ -250,7 +260,7 @@ mod tests {
             .expect("render synthetic screenshot");
             assert_eq!(image.width(), width);
             assert_eq!(image.height(), height);
-            // 三个槽位中心区域应出现非背景色的文字像素。
+            // 每个槽位中心区域应出现非背景色的文字像素。
             for slot in &layout.slots {
                 let rect = slot.to_pixel(width, height);
                 let mut lit = 0usize;

@@ -50,6 +50,7 @@ export const eventNames = {
   hudFast: "hud-fast",
   hudSmart: "hud-smart",
   hudHide: "hud-hide",
+  hudShow: "hud-show",
   hudTheme: "hud-theme",
   watcherStatus: "watcher-status",
   statusUpdated: "status-updated",

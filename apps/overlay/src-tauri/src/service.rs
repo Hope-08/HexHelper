@@ -5,14 +5,13 @@ use std::time::{Duration, Instant};
 
 use hexhelper_capture::{
     ensure_ocr_assets, match_slots_to_bundle, ocr_assets_status, recognize_auto,
-    recognize_layout_band, recognized_from_auto, ClientArea, MatchedSlot, OnnxOcrDetEngine,
+    recognize_offer_band, recognized_from_auto, ClientArea, MatchedSlot, OnnxOcrDetEngine,
     OnnxOcrEngine, PixelRect, RecognizedSlot, OCR_DET_MODEL_FILE, OCR_DICT_FILE, OCR_MODEL_FILE,
 };
 use hexhelper_core::{
     build_advice_request, build_local_summary, fetch_latest_meta, localize_core_builds,
-    rank_candidates, resolve_augment, resolve_hero, resolve_stat_shard, sync_and_save,
-    CandidateScore, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, ResolvedStatShard,
-    SyncSource, STAT_SHARD_RARITY,
+    name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero, sync_and_save,
+    CandidateScore, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, SyncSource,
 };
 use hexhelper_lol_api::{
     GameStateSource, LiveClientApiSource, LiveMatchContext, ReadOnlyLcuSource,
@@ -273,53 +272,147 @@ pub fn hide_hud_immediate(app: &AppHandle) {
     }
 }
 
+/// 根据窗口当前可见性更新手动隐藏标记，返回切换后是否应显示 HUD。
+fn apply_hud_toggle_state(manual_hidden: &std::sync::atomic::AtomicBool, window_visible: bool) -> bool {
+    if window_visible {
+        manual_hidden.store(true, Ordering::SeqCst);
+        false
+    } else {
+        manual_hidden.store(false, Ordering::SeqCst);
+        true
+    }
+}
+
 pub fn toggle_hud_visibility(app: &AppHandle) -> Result<bool, String> {
     let window = hud_window(app).ok_or_else(|| "未找到局内悬浮窗".to_string())?;
+    let state = app.state::<AppState>();
     let visible = is_hud_window_visible(&window);
-    if visible {
-        hide_hud(app);
+    let should_show = apply_hud_toggle_state(&state.hud_manual_hidden, visible);
+    if !should_show {
+        // F10 主动隐藏直接收起窗口，不派发 hud-hide，保留当前卡片内容供再次显示。
+        hide_hud_immediate(app);
         Ok(false)
     } else {
-        app.state::<AppState>().preview_seq.fetch_add(1, Ordering::SeqCst);
+        state.preview_seq.fetch_add(1, Ordering::SeqCst);
         show_hud_no_activate(&window);
+        let _ = app.emit("hud-show", ());
         Ok(true)
     }
 }
 
 /// 严格按游戏客户区高度 H 为基准等比缩放定位（1080p 基准：1080×104 悬停于 Y=77）：
 ///   s = clientH / 1080
-///   hudW = round(1080 * s) = clientH（水平居中）
+///   hudW = round(base_width * s)（水平居中；四选一时 base_width 按卡片节距加宽）
 ///   hudH = round(104 * s)
 ///   hudY = clientY + round(77 * s)（底边 181*s，距卡顶 195*s 稳留 14*s 净空）
-/// 返回前端 1080×104 一倍画板所需的 CSS transform scale 系数。
+/// 返回前端 base_width×104 一倍画板所需的 CSS transform scale 系数。
 pub fn compute_hud_geometry(
     client_area: &ClientArea,
     dpi_scale: f64,
 ) -> (u32, u32, i32, i32, f64) {
+    compute_hud_geometry_with_base_width(client_area, dpi_scale, HUD_BASE_WIDTH, None)
+}
+
+fn compute_hud_geometry_with_base_width(
+    client_area: &ClientArea,
+    dpi_scale: f64,
+    base_width: f64,
+    center_x: Option<f64>,
+) -> (u32, u32, i32, i32, f64) {
     let s = (client_area.height as f64 / 1080.0).max(0.45);
-    let raw_w = (HUD_BASE_WIDTH * s).round().max(480.0);
+    let raw_w = (base_width * s).round().max(480.0);
     // 极端窄屏窗口下按客户区宽度夹紧，同时等比维持高度与缩放系数
     let max_w = (client_area.width as f64 - 16.0).max(480.0);
     let effective_s = if raw_w > max_w {
-        max_w / HUD_BASE_WIDTH
+        max_w / base_width
     } else {
         s
     };
-    let phys_w = (HUD_BASE_WIDTH * effective_s).round() as u32;
+    let phys_w = (base_width * effective_s).round() as u32;
     let phys_h = (HUD_BASE_HEIGHT * effective_s).round() as u32;
-    let x = client_area.screen_x + ((client_area.width as i32 - phys_w as i32) / 2);
+    let x = match center_x {
+        Some(center) => {
+            let min_x = client_area.screen_x;
+            let max_x =
+                client_area.screen_x + (client_area.width as i32 - phys_w as i32).max(0);
+            (center.round() as i32 - phys_w as i32 / 2).clamp(min_x, max_x)
+        }
+        None => client_area.screen_x + ((client_area.width as i32 - phys_w as i32) / 2),
+    };
     let y = client_area.screen_y + (HUD_BASE_TOP_Y * s).round() as i32;
     let safe_dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
         dpi_scale
     } else {
         1.0
     };
-    let css_scale = (phys_w as f64 / safe_dpi) / HUD_BASE_WIDTH;
+    let css_scale = (phys_w as f64 / safe_dpi) / base_width;
     (phys_w, phys_h, x, y, css_scale)
 }
 
-/// 仅当尺寸/位置变化或窗口不可见时才调用原生 set/show，避免稳定展示期间每次刷新都重排窗口。
-fn apply_hud_geometry(window: &WebviewWindow, phys_w: u32, phys_h: u32, x: i32, y: i32) {
+/// 四选一时按检测到的卡片中心节距加宽 HUD，并返回卡片组中心屏幕 X 以对齐水平位置；
+/// 三选一或非法输入返回 None，保持原有居中几何。
+fn four_card_hud_layout(client_area: &ClientArea, rects: &[PixelRect]) -> Option<(f64, f64)> {
+    if rects.len() != 4 || client_area.height == 0 {
+        return None;
+    }
+    let mut centers: Vec<f64> = rects
+        .iter()
+        .map(|rect| rect.x as f64 + rect.width as f64 / 2.0)
+        .collect();
+    centers.sort_by(|a, b| a.total_cmp(b));
+    let pitch = (centers[3] - centers[0]) / 3.0;
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return None;
+    }
+    // 4 列网格：左右 padding 共 20px、3 个 12px 列间距，列中心距 = (base_width - 20 + 12) / 4。
+    let spacing_base = pitch * HUD_BASE_WIDTH / client_area.height as f64;
+    let width = spacing_base * 4.0 + 8.0;
+    let max_width = ((client_area.width as f64 - 16.0).max(480.0) * HUD_BASE_WIDTH
+        / client_area.height as f64)
+        .max(HUD_BASE_WIDTH);
+    let width = width.clamp(HUD_BASE_WIDTH, max_width);
+    // 首尾槽中心中点作为卡片组中心（屏幕坐标）。
+    let group_center = client_area.screen_x as f64 + (centers[0] + centers[3]) / 2.0;
+    Some((width, group_center))
+}
+
+#[cfg(test)]
+fn hud_base_width_for_cards(client_area: &ClientArea, rects: &[PixelRect]) -> f64 {
+    four_card_hud_layout(client_area, rects)
+        .map(|(width, _)| width)
+        .unwrap_or(HUD_BASE_WIDTH)
+}
+
+fn compute_hud_geometry_above_cards(
+    client_area: &ClientArea,
+    dpi_scale: f64,
+    rects: &[PixelRect],
+) -> (u32, u32, i32, i32, f64) {
+    let (base_width, center_x) = match four_card_hud_layout(client_area, rects) {
+        Some((width, center)) => (width, Some(center)),
+        None => (HUD_BASE_WIDTH, None),
+    };
+    compute_hud_geometry_with_base_width(client_area, dpi_scale, base_width, center_x)
+}
+
+/// 仅当尺寸/位置变化或窗口不可见时才调用原生 set/show；allow_show=false 时只更新几何不显示窗口。
+fn should_show_hud(
+    size_changed: bool,
+    pos_changed: bool,
+    window_visible: bool,
+    allow_show: bool,
+) -> bool {
+    allow_show && (size_changed || pos_changed || !window_visible)
+}
+
+fn apply_hud_geometry(
+    window: &WebviewWindow,
+    phys_w: u32,
+    phys_h: u32,
+    x: i32,
+    y: i32,
+    allow_show: bool,
+) {
     let size_changed = window
         .inner_size()
         .map(|size| size.width != phys_w || size.height != phys_h)
@@ -334,24 +427,35 @@ fn apply_hud_geometry(window: &WebviewWindow, phys_w: u32, phys_h: u32, x: i32, 
     if pos_changed {
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
-    if size_changed || pos_changed || !is_hud_window_visible(window) {
+    if should_show_hud(
+        size_changed,
+        pos_changed,
+        is_hud_window_visible(window),
+        allow_show,
+    ) {
         show_hud_no_activate(window);
     }
 }
 
-/// 将局内 HUD 精确等比定位在游戏三张海克斯卡正上方，返回前端 CSS 缩放系数。
+/// 将局内 HUD 精确等比定位在游戏海克斯选卡卡片正上方，返回前端 CSS 缩放系数。
+/// 用户手动隐藏（F10）期间只更新尺寸/位置/数据，不自动显示窗口。
 pub fn position_hud_above_cards(
     app: &AppHandle,
     client_area: &ClientArea,
-    _rects: &[PixelRect],
+    rects: &[PixelRect],
 ) -> f64 {
     let Some(window) = hud_window(app) else {
         return 1.0;
     };
-    app.state::<AppState>().preview_seq.fetch_add(1, Ordering::SeqCst);
+    let state = app.state::<AppState>().inner().clone();
+    let manual_hidden = state.hud_manual_hidden.load(Ordering::SeqCst);
+    if !manual_hidden {
+        state.preview_seq.fetch_add(1, Ordering::SeqCst);
+    }
     let dpi = window.scale_factor().unwrap_or(1.0);
-    let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(client_area, dpi);
-    apply_hud_geometry(&window, phys_w, phys_h, x, y);
+    let (phys_w, phys_h, x, y, css_scale) =
+        compute_hud_geometry_above_cards(client_area, dpi, rects);
+    apply_hud_geometry(&window, phys_w, phys_h, x, y, !manual_hidden);
     css_scale
 }
 
@@ -381,7 +485,8 @@ pub fn position_hud_center_top(app: &AppHandle) -> f64 {
     };
     let dpi = monitor.scale_factor();
     let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(&area, dpi);
-    apply_hud_geometry(&window, phys_w, phys_h, x, y);
+    // 主动预览允许显示窗口，但不修改 hud_manual_hidden 标记。
+    apply_hud_geometry(&window, phys_w, phys_h, x, y, true);
     css_scale
 }
 
@@ -502,27 +607,6 @@ fn resolve_hero_name(bundle: &KnowledgeBundle, query: &str) -> Option<String> {
     bundle.heroes.get(query).map(|hero| hero.name.clone())
 }
 
-fn shard_candidate(query: &str, shard: ResolvedStatShard) -> CandidateScore {
-    CandidateScore {
-        query: query.to_string(),
-        augment_id: shard.id,
-        augment_name: shard.name,
-        rarity: STAT_SHARD_RARITY.to_string(),
-        description: shard.description,
-        icon_path: String::new(),
-        match_score: shard.match_score,
-        all_games: 0,
-        all_wins: 0,
-        all_win_rate: 0.0,
-        all_wilson: 0.0,
-        top_games: 0,
-        top_wins: 0,
-        top_win_rate: 0.0,
-        top_wilson: 0.0,
-        tags: Vec::new(),
-    }
-}
-
 fn prepare_frame_from_matched(
     bundle: &KnowledgeBundle,
     matched: &[MatchedSlot],
@@ -530,56 +614,24 @@ fn prepare_frame_from_matched(
     context: &LiveMatchContext,
     fallback_slots: Option<&[Option<String>]>,
 ) -> Result<PreparedCardFrame, String> {
-    let shard_mode = matched
-        .iter()
-        .filter(|slot| resolve_stat_shard(&slot.raw_text).is_some())
-        .count()
-        >= 2;
+    let slot_count = matched.len();
     let resolved_count = matched.iter().filter(|slot| slot.resolved.is_some()).count();
-    let can_merge_partial = matched.len() == 3
-        && resolved_count == 2
+    // 局部缺槽回填要求所有已识别槽位在当前 fallback 同 index 名称逐一匹配，
+    // 避免同名卡片换位或其它候选误重名时把错误卡片回填到缺失槽。
+    let can_merge_partial = matches!(slot_count, 3 | 4)
+        && resolved_count + 1 == slot_count
         && fallback_slots.is_some_and(|previous| {
-            previous.len() == 3
-                && previous.iter().flatten().any(|previous_name| {
-                    matched.iter().any(|slot| {
-                        slot.resolved
-                            .as_ref()
-                            .is_some_and(|resolved| &resolved.name == previous_name)
-                    })
+            previous.len() == slot_count
+                && matched.iter().enumerate().all(|(index, slot)| match &slot.resolved {
+                    Some(resolved) => {
+                        previous.get(index).and_then(Option::as_deref) == Some(resolved.name.as_str())
+                    }
+                    None => true,
                 })
         });
 
-    let mut shard_candidates: Vec<CandidateScore> = Vec::new();
     let mut ocr_slots: Vec<OcrSlotView> = Vec::with_capacity(matched.len());
     for (index, slot) in matched.iter().enumerate() {
-        if shard_mode {
-            if let Some(shard) = resolve_stat_shard(&slot.raw_text) {
-                if !shard_candidates
-                    .iter()
-                    .any(|candidate| candidate.augment_id == shard.id)
-                {
-                    shard_candidates.push(shard_candidate(&slot.raw_text, shard.clone()));
-                }
-                ocr_slots.push(OcrSlotView {
-                    slot: slot.slot,
-                    raw_text: slot.raw_text.clone(),
-                    ocr_confidence: slot.ocr_confidence,
-                    matched_id: Some(shard.id.clone()),
-                    matched_name: Some(shard.name.clone()),
-                    match_score: Some(shard.match_score),
-                });
-            } else {
-                ocr_slots.push(OcrSlotView {
-                    slot: slot.slot,
-                    raw_text: slot.raw_text.clone(),
-                    ocr_confidence: slot.ocr_confidence,
-                    matched_id: None,
-                    matched_name: None,
-                    match_score: None,
-                });
-            }
-            continue;
-        }
         let mut matched_id = slot.resolved.as_ref().map(|item| item.id.clone());
         let mut matched_name = slot.resolved.as_ref().map(|item| item.name.clone());
         let mut match_score = slot.resolved.as_ref().map(|item| item.match_score);
@@ -621,23 +673,19 @@ fn prepare_frame_from_matched(
         .or(fallback_hero)
         .ok_or_else(|| format!("无法识别英雄 '{hero_query}'"))?;
 
-    let (resolved_hero, ranked) = if shard_mode {
-        (resolved_hero, shard_candidates)
-    } else {
-        let mut unique_candidates: Vec<String> = Vec::new();
-        for slot in &ocr_slots {
-            if let Some(name) = &slot.matched_name {
-                if !unique_candidates.contains(name) {
-                    unique_candidates.push(name.clone());
-                }
+    let mut unique_candidates: Vec<String> = Vec::new();
+    for slot in &ocr_slots {
+        if let Some(name) = &slot.matched_name {
+            if !unique_candidates.contains(name) {
+                unique_candidates.push(name.clone());
             }
         }
-        if unique_candidates.is_empty() {
-            (resolved_hero, Vec::new())
-        } else {
-            rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
-                .map_err(|error| format!("胜率排序失败: {error}"))?
-        }
+    }
+    let (resolved_hero, ranked) = if unique_candidates.is_empty() {
+        (resolved_hero, Vec::new())
+    } else {
+        rank_candidates(bundle, &resolved_hero.name, &unique_candidates)
+            .map_err(|error| format!("胜率排序失败: {error}"))?
     };
 
     let hero_info = bundle.heroes.get(&resolved_hero.id);
@@ -897,7 +945,7 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
         let prepared = tokio::task::spawn_blocking(move || {
             crate::win32_ext::lower_current_thread_priority();
             let recognized = match band {
-                Some(band) => recognize_layout_band(
+                Some(band) => recognize_offer_band(
                     rec.as_ref(),
                     &image,
                     band.origin_x,
@@ -905,6 +953,8 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
                     client_area.width,
                     client_area.height,
                     &band.layout,
+                    &bundle_task,
+                    None,
                 )
                 .map_err(|error| format!("标题带识卡失败: {error}"))?,
                 None => {
@@ -959,7 +1009,7 @@ pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
             }
             Ok(Ok(_)) => {
                 tracing::debug!("手动识卡未匹配: elapsed={}ms", started.elapsed().as_millis());
-                emit_notice(&app_handle, "画面中未发现海克斯三选一卡片");
+                emit_notice(&app_handle, "画面中未发现海克斯选卡卡片");
             }
             Ok(Err(error)) => {
                 tracing::warn!("手动识卡失败: {error}");
@@ -1111,6 +1161,93 @@ pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+const ADVICE_PICK_SIMILARITY_MIN: f64 = 0.72;
+const ADVICE_PICK_AMBIGUITY_GAP: f64 = 0.05;
+
+/// 用当前候选集合校验 AI 返回的 pick：精确名称优先，其次候选内相似度与知识库解析；
+/// 命中改写为候选规范全名，未命中或歧义回退到大数据首推，确保首推一致。
+fn reconcile_advice_pick(
+    advice: &mut hexhelper_core::AdviceResponse,
+    ranked: &[CandidateScore],
+    bundle: &KnowledgeBundle,
+) {
+    if ranked.is_empty() {
+        return;
+    }
+    let raw = advice.pick.trim();
+    let target = normalize_name(raw);
+    if !target.is_empty() {
+        let exact: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| normalize_name(&candidate.augment_name) == target)
+            .map(|(index, _)| index)
+            .collect();
+        if exact.len() == 1 {
+            advice.pick = ranked[exact[0]].augment_name.clone();
+            return;
+        }
+        if exact.len() > 1 {
+            let first_name = &ranked[exact[0]].augment_name;
+            if exact
+                .iter()
+                .all(|&index| ranked[index].augment_name == *first_name)
+            {
+                advice.pick = first_name.clone();
+                return;
+            }
+        }
+    }
+    let mut scores: Vec<(usize, f64)> = ranked
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            (
+                index,
+                name_similarity(raw, &candidate.augment_name),
+            )
+        })
+        .collect();
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if let Some(&(best_index, best_score)) = scores.first() {
+        if best_score >= ADVICE_PICK_SIMILARITY_MIN {
+            let ambiguous = scores.get(1).is_some_and(|&(_, second_score)| {
+                best_score - second_score < ADVICE_PICK_AMBIGUITY_GAP
+            });
+            if !ambiguous {
+                advice.pick = ranked[best_index].augment_name.clone();
+                return;
+            }
+            advice.pick = ranked[0].augment_name.clone();
+            return;
+        }
+    }
+    if let Some(resolved) = resolve_augment(bundle, raw) {
+        let by_id: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.augment_id == resolved.id)
+            .map(|(index, _)| index)
+            .collect();
+        if by_id.len() == 1 {
+            advice.pick = ranked[by_id[0]].augment_name.clone();
+            return;
+        }
+        let resolved_norm = normalize_name(&resolved.name);
+        let by_name: Vec<usize> = ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| normalize_name(&candidate.augment_name) == resolved_norm)
+            .map(|(index, _)| index)
+            .collect();
+        if by_name.len() == 1 {
+            advice.pick = ranked[by_name[0]].augment_name.clone();
+            return;
+        }
+    }
+    advice.pick = ranked[0].augment_name.clone();
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_smart_layer(
     state: &AppState,
@@ -1172,15 +1309,18 @@ async fn run_smart_layer(
     };
     let guard = Duration::from_millis(timeout_ms.saturating_add(500));
     match tokio::time::timeout(guard, client.advise(&request)).await {
-        Ok(Ok(advice)) => SmartLayerPayload {
-            analysis_id,
-            status: "ok".to_string(),
-            message: "AI 建议已更新".to_string(),
-            profile: Some(profile_name),
-            protocol: Some(protocol.as_str().to_string()),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            advice: Some(advice),
-        },
+        Ok(Ok(mut advice)) => {
+            reconcile_advice_pick(&mut advice, ranked, bundle);
+            SmartLayerPayload {
+                analysis_id,
+                status: "ok".to_string(),
+                message: "AI 建议已更新".to_string(),
+                profile: Some(profile_name),
+                protocol: Some(protocol.as_str().to_string()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                advice: Some(advice),
+            }
+        }
         Ok(Err(error)) => {
             tracing::warn!("AI 选卡请求失败，静默降级本地摘要: {error}");
             SmartLayerPayload {
@@ -1253,6 +1393,77 @@ mod tests {
     }
 
     #[test]
+    fn widens_hud_width_for_four_card_pitch() {
+        let area = ClientArea {
+            screen_x: 0,
+            screen_y: 0,
+            width: 1920,
+            height: 1080,
+            window_x: 0,
+            window_y: 0,
+            window_width: 1920,
+            window_height: 1080,
+        };
+        let rects: Vec<PixelRect> = (0..4)
+            .map(|index| PixelRect {
+                x: 276 + index * 384,
+                y: 400,
+                width: 216,
+                height: 54,
+            })
+            .collect();
+        assert!((hud_base_width_for_cards(&area, &rects) - 1544.0).abs() < 1e-6);
+        assert!((hud_base_width_for_cards(&area, &rects[..3]) - HUD_BASE_WIDTH).abs() < 1e-6);
+        let (phys_w, phys_h, x, y, css_scale) =
+            compute_hud_geometry_with_base_width(&area, 1.0, 1544.0, None);
+        assert_eq!((phys_w, phys_h, x, y), (1544, 114, 188, 70));
+        assert!((css_scale - 1.0).abs() < 1e-6);
+        let centered = compute_hud_geometry_above_cards(&area, 1.0, &rects);
+        assert_eq!((centered.0, centered.1, centered.2, centered.3), (1544, 114, 188, 70));
+
+        // 卡片组整体右移 120px：HUD 中心跟随卡片组中心而不是客户区中心。
+        let shifted: Vec<PixelRect> = (0..4)
+            .map(|index| PixelRect {
+                x: 396 + index * 384,
+                y: 400,
+                width: 216,
+                height: 54,
+            })
+            .collect();
+        let off_center = compute_hud_geometry_above_cards(&area, 1.0, &shifted);
+        assert_eq!((off_center.0, off_center.1, off_center.2, off_center.3), (1544, 114, 308, 70));
+
+        // 卡片组靠近右边界时 HUD 水平位置被 clamp 在客户区内。
+        let right_shifted: Vec<PixelRect> = (0..4)
+            .map(|index| PixelRect {
+                x: 552 + index * 384,
+                y: 400,
+                width: 216,
+                height: 54,
+            })
+            .collect();
+        let clamped = compute_hud_geometry_above_cards(&area, 1.0, &right_shifted);
+        assert_eq!((clamped.0, clamped.1, clamped.2, clamped.3), (1544, 114, 376, 70));
+    }
+
+    #[test]
+    fn manual_hidden_blocks_auto_show_and_toggle_updates_state() {
+        use std::sync::atomic::AtomicBool;
+
+        let flag = AtomicBool::new(false);
+        assert!(apply_hud_toggle_state(&flag, false));
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!apply_hud_toggle_state(&flag, true));
+        assert!(flag.load(Ordering::SeqCst));
+
+        assert!(should_show_hud(false, false, false, true));
+        assert!(should_show_hud(true, false, true, true));
+        assert!(!should_show_hud(false, false, true, true));
+        assert!(!should_show_hud(true, false, true, false));
+        assert!(!should_show_hud(false, false, false, false));
+    }
+
+    #[test]
     fn scales_main_console_by_monitor_logical_height() {
         // 1080p 100% 为基准，低于 1080p 逻辑高度不再缩小
         assert!((compute_main_scale(1080, 1.0) - 1.0).abs() < 1e-6);
@@ -1270,7 +1481,12 @@ mod tests {
     #[test]
     fn partial_match_merges_missing_slot_only_when_previous_cards_overlap() {
         let mut augments = BTreeMap::new();
-        for (id, name) in [("1388", "无限循环往复"), ("1030", "尤里卡"), ("1048", "珠光护手")] {
+        for (id, name) in [
+            ("1388", "无限循环往复"),
+            ("1030", "尤里卡"),
+            ("1048", "珠光护手"),
+            ("1069", "小丑学院"),
+        ] {
             augments.insert(
                 id.to_string(),
                 AugmentInfo {
@@ -1321,6 +1537,7 @@ mod tests {
             game_mode: "KIWI".to_string(),
             game_time_secs: 0,
             level: 11,
+            is_dead: false,
             hero: Some("拉克丝".to_string()),
             enemies: Vec::new(),
             picked_augments: Vec::new(),
@@ -1371,96 +1588,197 @@ mod tests {
             Some("其它三".to_string()),
         ];
         let not_merged_unrelated =
-            prepare_frame_from_matched(&bundle, &matched, rects, &context, Some(&unrelated))
+            prepare_frame_from_matched(&bundle, &matched, rects.clone(), &context, Some(&unrelated))
                 .expect("unrelated frame");
         assert_eq!(not_merged_unrelated.ocr_slots[1].matched_name, None);
+
+        // 同名卡片但位置不一致：逐位置校验失败，不能回填中间缺失槽。
+        let swapped = vec![
+            Some("珠光护手".to_string()),
+            Some("尤里卡".to_string()),
+            Some("无限循环往复".to_string()),
+        ];
+        let not_merged_swapped =
+            prepare_frame_from_matched(&bundle, &matched, rects.clone(), &context, Some(&swapped))
+                .expect("swapped frame");
+        assert_eq!(not_merged_swapped.ocr_slots[1].matched_name, None);
+
+        let four_matched = vec![
+            MatchedSlot {
+                slot: 0,
+                raw_text: "无限循环往复".to_string(),
+                ocr_confidence: 0.99,
+                resolved: resolve_augment(&bundle, "无限循环往复"),
+            },
+            MatchedSlot {
+                slot: 1,
+                raw_text: "珠光护手".to_string(),
+                ocr_confidence: 0.98,
+                resolved: resolve_augment(&bundle, "珠光护手"),
+            },
+            MatchedSlot {
+                slot: 2,
+                raw_text: "口口口".to_string(),
+                ocr_confidence: 0.2,
+                resolved: None,
+            },
+            MatchedSlot {
+                slot: 3,
+                raw_text: "小丑学院".to_string(),
+                ocr_confidence: 0.97,
+                resolved: resolve_augment(&bundle, "小丑学院"),
+            },
+        ];
+        let four_rects = vec![
+            PixelRect { x: 0, y: 0, width: 10, height: 10 },
+            PixelRect { x: 20, y: 0, width: 10, height: 10 },
+            PixelRect { x: 40, y: 0, width: 10, height: 10 },
+            PixelRect { x: 60, y: 0, width: 10, height: 10 },
+        ];
+        let four_fallback = vec![
+            Some("无限循环往复".to_string()),
+            Some("珠光护手".to_string()),
+            Some("尤里卡".to_string()),
+            Some("小丑学院".to_string()),
+        ];
+        let four_merged = prepare_frame_from_matched(
+            &bundle,
+            &four_matched,
+            four_rects,
+            &context,
+            Some(&four_fallback),
+        )
+        .expect("merged four-slot frame");
+        assert_eq!(four_merged.ocr_slots[2].matched_name.as_deref(), Some("尤里卡"));
+        assert_eq!(four_merged.ranked.len(), 4);
+
+        let four_swapped_fallback = vec![
+            Some("小丑学院".to_string()),
+            Some("珠光护手".to_string()),
+            Some("尤里卡".to_string()),
+            Some("无限循环往复".to_string()),
+        ];
+        let four_swapped_rects = vec![
+            PixelRect { x: 0, y: 0, width: 10, height: 10 },
+            PixelRect { x: 20, y: 0, width: 10, height: 10 },
+            PixelRect { x: 40, y: 0, width: 10, height: 10 },
+            PixelRect { x: 60, y: 0, width: 10, height: 10 },
+        ];
+        let four_swapped = prepare_frame_from_matched(
+            &bundle,
+            &four_matched,
+            four_swapped_rects,
+            &context,
+            Some(&four_swapped_fallback),
+        )
+        .expect("swapped four frame");
+        assert_eq!(four_swapped.ocr_slots[2].matched_name, None);
     }
 
-    #[test]
-    fn prepares_stat_shard_selection_as_zero_sample_candidates() {
-        let mut heroes = BTreeMap::new();
-        heroes.insert(
-            "99".to_string(),
-            HeroInfo {
-                id: "99".to_string(),
-                name: "拉克丝".to_string(),
-                title: String::new(),
-                games: 100,
-                wins: 50,
-                win_rate: 0.5,
-                pick_rate: 0.0,
-                rank: 1,
-                low_sample: false,
-                core_builds: Vec::new(),
-            },
-        );
-        let bundle = KnowledgeBundle {
+    fn candidate_score(id: &str, name: &str) -> CandidateScore {
+        CandidateScore {
+            query: name.to_string(),
+            augment_id: id.to_string(),
+            augment_name: name.to_string(),
+            rarity: "prismatic".to_string(),
+            description: String::new(),
+            icon_path: String::new(),
+            match_score: 1.0,
+            all_games: 100,
+            all_wins: 50,
+            all_win_rate: 0.5,
+            all_wilson: 0.49,
+            top_games: 0,
+            top_wins: 0,
+            top_win_rate: 0.0,
+            top_wilson: 0.0,
+            tags: Vec::new(),
+        }
+    }
+
+    fn advice_response(pick: &str) -> hexhelper_core::AdviceResponse {
+        hexhelper_core::AdviceResponse {
+            pick: pick.to_string(),
+            should_reroll: false,
+            synergy: "联动".to_string(),
+            counter_note: "阵容".to_string(),
+            build_shift: "出装".to_string(),
+            confidence: "高".to_string(),
+        }
+    }
+
+    fn bundle_with_augments(names: &[(&str, &str)]) -> KnowledgeBundle {
+        let mut augments = BTreeMap::new();
+        for &(id, name) in names {
+            augments.insert(
+                id.to_string(),
+                AugmentInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    rarity: "prismatic".to_string(),
+                    description: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
+        KnowledgeBundle {
             meta: BundleMeta {
                 patch: "test".to_string(),
                 seq: 1,
                 snapshot_at: None,
                 source_path: "test".to_string(),
-                hero_count: 1,
-                augment_count: 0,
+                hero_count: 0,
+                augment_count: augments.len(),
                 described_augment_count: 0,
             },
-            heroes,
+            heroes: BTreeMap::new(),
             items: BTreeMap::new(),
             item_icons: BTreeMap::new(),
-            augments: BTreeMap::new(),
+            augments,
             hero_augments: BTreeMap::new(),
             top_hero_augments: BTreeMap::new(),
-        };
-        let context = LiveMatchContext {
-            source: "test".to_string(),
-            phase: "InProgress".to_string(),
-            game_mode: "KIWI".to_string(),
-            game_time_secs: 30,
-            level: 5,
-            hero: Some("拉克丝".to_string()),
-            enemies: Vec::new(),
-            picked_augments: Vec::new(),
-        };
-        let rect = PixelRect { x: 0, y: 0, width: 10, height: 10 };
-        let recognized = vec![
-            RecognizedSlot {
-                slot: 0,
-                text: "技能急速碎片".to_string(),
-                confidence: 0.99,
-                rect,
-            },
-            RecognizedSlot {
-                slot: 1,
-                text: "力量碎片".to_string(),
-                confidence: 0.98,
-                rect,
-            },
-            RecognizedSlot {
-                slot: 2,
-                text: "魔法抗性碎片".to_string(),
-                confidence: 0.97,
-                rect,
-            },
+        }
+    }
+
+    #[test]
+    fn reconciles_advice_pick_against_ranked_candidates() {
+        let bundle = bundle_with_augments(&[
+            ("1388", "无限循环往复"),
+            ("1068", "循环往复"),
+            ("1048", "珠光护手"),
+            ("2001", "甲乙丙丁"),
+            ("2002", "甲乙丙戊"),
+        ]);
+        let ranked = vec![
+            candidate_score("1388", "无限循环往复"),
+            candidate_score("1068", "循环往复"),
+            candidate_score("1048", "珠光护手"),
         ];
-        let prepared = prepare_frame_from_recognized(&bundle, &recognized, &context, None)
-            .expect("shard frame");
-        assert_eq!(prepared.ranked.len(), 3);
-        assert_eq!(prepared.ranked[0].augment_id, "shard:ah");
-        assert_eq!(prepared.ranked[1].augment_id, "shard:hybrid_ad_ap");
-        assert_eq!(prepared.ranked[2].augment_id, "shard:mr");
-        assert_eq!(prepared.ranked[0].rarity, STAT_SHARD_RARITY);
-        assert_eq!(prepared.ranked[0].all_games, 0);
-        assert_eq!(prepared.ocr_slots[0].matched_name.as_deref(), Some("技能急速碎片"));
-        assert!(prepared.combo_key.starts_with("shard:ah|shard:hybrid_ad_ap|shard:mr|99"));
-        let summary = build_local_summary(
-            &prepared.hero.name,
-            prepared.hero.win_rate,
-            &prepared.hero.core_builds,
-            &prepared.ranked,
-        )
-        .expect("shard summary");
-        assert!(summary.pick.is_empty());
-        assert!(!summary.should_reroll);
+
+        let mut exact = advice_response(" 循环往复！ ");
+        reconcile_advice_pick(&mut exact, &ranked, &bundle);
+        assert_eq!(exact.pick, "循环往复");
+        assert_eq!(exact.synergy, "联动");
+        assert_eq!(exact.counter_note, "阵容");
+        assert_eq!(exact.build_shift, "出装");
+
+        let mut resolved = advice_response("无限循坏往");
+        reconcile_advice_pick(&mut resolved, &ranked, &bundle);
+        assert_eq!(resolved.pick, "无限循环往复");
+
+        let mut unknown = advice_response("完全不存在的卡");
+        reconcile_advice_pick(&mut unknown, &ranked, &bundle);
+        assert_eq!(unknown.pick, "无限循环往复");
+        assert_eq!(unknown.confidence, "高");
+
+        let ambiguous_ranked = vec![
+            candidate_score("2001", "甲乙丙丁"),
+            candidate_score("2002", "甲乙丙戊"),
+        ];
+        let mut ambiguous = advice_response("甲乙丙");
+        reconcile_advice_pick(&mut ambiguous, &ambiguous_ranked, &bundle);
+        assert_eq!(ambiguous.pick, "甲乙丙丁");
+        assert_eq!(ambiguous.counter_note, "阵容");
     }
 
     #[test]
@@ -1476,7 +1794,12 @@ mod tests {
         let engine = OnnxOcrEngine::from_paths(&model_path, &dict_path).expect("load OCR engine");
         let fixture = FixtureGameStateSource::new(root.join("fixtures/allgamedata_sample.json"));
         let context = fixture.load_sync().expect("load fixture game state");
-        let layout_dir = root.join("data");
+        // 首次快路径会落盘布局，测试使用临时目录避免污染仓库 data/。
+        let layout_dir = std::env::temp_dir().join(format!(
+            "hexhelper-overlay-auto-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&layout_dir);
 
         for file_name in ["sample_1080p.png", "sample_3440x1440.png"] {
             let image = load_image(&root.join("fixtures").join(file_name)).expect("load fixture image");
@@ -1495,5 +1818,6 @@ mod tests {
             assert!(!summary.headline.is_empty());
             assert!(!summary.detail.is_empty());
         }
+        let _ = std::fs::remove_dir_all(&layout_dir);
     }
 }

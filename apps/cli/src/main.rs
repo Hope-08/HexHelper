@@ -54,7 +54,7 @@ enum Commands {
     },
     /// 离线回放：对多分辨率截图执行裁剪 + ONNX OCR + 模糊匹配 + Wilson 排序
     Replay {
-        /// 海克斯三选一截图路径
+        /// 海克斯选卡截图路径（三选一或四选一）
         #[arg(long)]
         image: PathBuf,
         /// allgamedata 格式的对局样本 JSON
@@ -67,7 +67,7 @@ enum Commands {
         #[arg(long)]
         no_llm: bool,
     },
-    /// 用 Windows 系统自带中文字体生成多分辨率海克斯三选一模拟截图
+    /// 用 Windows 系统自带中文字体生成多分辨率海克斯 3/4 选一模拟截图
     GenFixtures {
         /// 输出目录（默认 fixtures）
         #[arg(long, default_value = "fixtures")]

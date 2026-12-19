@@ -16,9 +16,12 @@ pub struct LiveMatchContext {
     pub game_mode: String,
     #[serde(default)]
     pub game_time_secs: u64,
-    /// 当前玩家等级（KIWI 模式 activePlayer 通常带有 level，用于海克斯选卡阶段门控）。
+    /// 当前玩家等级（KIWI 模式 activePlayer 通常带有 level，用于海克斯选卡阶段加速触发）。
     #[serde(default)]
     pub level: u64,
+    /// 当前玩家是否阵亡（阵亡后商店/选卡界面才可能弹出，用于额外选卡触发）。
+    #[serde(default)]
+    pub is_dead: bool,
     pub hero: Option<String>,
     pub enemies: Vec<String>,
     #[serde(default)]
@@ -164,6 +167,12 @@ pub fn parse_allgamedata(value: &Value, source: &str) -> Result<LiveMatchContext
         })
         .unwrap_or(0);
 
+    let is_dead = active_player
+        .and_then(|player| player.get("isDead"))
+        .and_then(Value::as_bool)
+        .or_else(|| active.get("isDead").and_then(Value::as_bool))
+        .unwrap_or(false);
+
     let game_data = value.get("gameData");
     let game_mode = game_data
         .and_then(|data| data.get("gameMode"))
@@ -183,6 +192,7 @@ pub fn parse_allgamedata(value: &Value, source: &str) -> Result<LiveMatchContext
         game_mode,
         game_time_secs,
         level,
+        is_dead,
         hero,
         enemies,
         picked_augments,
