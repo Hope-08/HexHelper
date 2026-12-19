@@ -183,10 +183,10 @@ HexHelper/
   2. `lol-api` 实现只读 LCU、`127.0.0.1:2999` 解析与离线 Fixture 回放，单测通过。
   3. `capture` 实现 PerMonitorV2 DPI 感知、中心锚点归一化裁剪与 ONNX OCR 识别链路，开发机通过离线合成/实拍多分辨率图片（1080p / 1440p / 21:9）验证裁剪坐标与匹配正确。
 
-### M3：Tauri v2 绿色便携悬浮窗 + 5 秒红框校准
+### M3：Tauri v2 绿色便携悬浮窗 + 5 秒红框校准（历史里程碑，部分能力已被 M4 取代）
 - **范围**：`apps/overlay`、`scripts/`（及 `crates/core` 热键/建议请求复用、`crates/capture` OCR 下载抽取）
 - **验收标准**：
-  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键，完成首批 Tauri v2 悬浮窗、5 协议设置页与绿色便携打包闭环。
+  1. 支持无边框透明、置顶、鼠标穿透切换与可配置全局热键，完成首批 Tauri v2 悬浮窗、5 协议设置页与绿色便携打包闭环（历史实现；当前已改为永久鼠标穿透，仅保留 Ctrl+F5 / F10 两个兜底热键，见 M4）。
   2. `cargo test --workspace`、前端 `pnpm build`、Release 构建与 `scripts/package-portable.ps1` 绿色便携打包全部通过。
 
 ### M4（HexHelper 0.1.2）：双窗口架构 + 零校准自动守望 + 源计划机甲主控台

@@ -58,7 +58,7 @@ impl OnnxOcrDetEngine {
         if frame.width() < 64 || frame.height() < 64 {
             return Ok(Vec::new());
         }
-        // 海克斯三选一卡片位于画面中部（水平 12%..88%，垂直 18%..80%）。
+        // 海克斯三选一/四选一卡片位于画面中部（水平 12%..88%，垂直 18%..80%）。
         let roi_x = (frame.width() as f64 * 0.12).round() as u32;
         let roi_y = (frame.height() as f64 * 0.18).round() as u32;
         let roi_w = ((frame.width() as f64 * 0.76).round() as u32).min(frame.width() - roi_x);

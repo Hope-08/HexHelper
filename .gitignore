@@ -16,6 +16,9 @@ config.local.json
 .env
 .env.*
 
+# Local CodeGraph index
+.codegraph/
+
 # OS / IDE
 .DS_Store
 Thumbs.db
