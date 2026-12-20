@@ -83,39 +83,6 @@ export function tagMeta(tag: string): { label: string; cls: string } {
   }
 }
 
-/** 将浏览器 KeyboardEvent 录制成 Tauri 全局快捷键格式（如 Alt+H、Ctrl+F5、Ctrl+Shift+A）。 */
-export function recordShortcutFromEvent(event: KeyboardEvent): string | null {
-  const key = event.key;
-  if (["Control", "Shift", "Alt", "Meta", "Process", "Dead"].includes(key)) {
-    return null;
-  }
-  const mods: string[] = [];
-  if (event.ctrlKey) mods.push("Ctrl");
-  if (event.altKey) mods.push("Alt");
-  if (event.shiftKey) mods.push("Shift");
-
-  let normalized = "";
-  if (/^F([1-9]|1[0-2])$/i.test(key)) {
-    normalized = key.toUpperCase();
-  } else if (key.length === 1 && /[a-z0-9]/i.test(key)) {
-    normalized = key.toUpperCase();
-  } else if (key === "`" || key === "~") {
-    normalized = "Backquote";
-  } else if (key === "Tab") {
-    normalized = "Tab";
-  } else if (key === "Escape") {
-    return null;
-  } else {
-    return null;
-  }
-
-  // 单字母/数字必须配合修饰键，避免把 QWER/1234 技能键抢走。
-  if (mods.length === 0 && !normalized.startsWith("F") && normalized !== "Backquote") {
-    return null;
-  }
-  return [...mods, normalized].join("+");
-}
-
 export function requireElement<T extends HTMLElement>(
   selector: string,
   root: ParentNode = document,

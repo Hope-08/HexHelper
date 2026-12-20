@@ -1,9 +1,7 @@
 use serde::Serialize;
 
 use crate::data::KnowledgeBundle;
-use crate::llm::{
-    localize_core_builds, AdviceCandidate, AdviceHero, AdvicePickedAugment, AdviceRequest,
-};
+use crate::llm::{AdviceCandidate, AdviceHero, AdvicePickedAugment, AdviceRequest};
 use crate::ranker::{resolve_augment, resolve_hero, CandidateScore, ResolvedHero, Tag};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -18,7 +16,6 @@ pub struct LocalFallbackSummary {
 pub fn build_local_summary(
     hero_name: &str,
     hero_win_rate: f64,
-    core_builds: &[Vec<String>],
     ranked: &[CandidateScore],
 ) -> Option<LocalFallbackSummary> {
     let best = ranked.first()?;
@@ -43,12 +40,6 @@ pub fn build_local_summary(
         format!("持平{hero_name}平均胜率")
     };
 
-    let build_text = core_builds
-        .first()
-        .filter(|items| !items.is_empty())
-        .map(|items| format!("常用三件套：{}", items.iter().take(3).cloned().collect::<Vec<_>>().join(" › ")))
-        .unwrap_or_default();
-
     let headline = if all_traps {
         format!("候选胜率均偏低，建议刷新换一批 · 相对最稳【{}】", best.augment_name)
     } else if best.tags.contains(&Tag::HighEloGem) {
@@ -59,9 +50,7 @@ pub fn build_local_summary(
         format!("推荐【{}】· {delta_text}", best.augment_name)
     };
 
-    let detail = if !build_text.is_empty() {
-        build_text
-    } else if best.top_games > 0 {
+    let detail = if best.top_games > 0 {
         format!("高分局胜率 {:.1}%", best.top_win_rate * 100.0)
     } else {
         "已按大数据胜率自动排序".to_string()
@@ -122,25 +111,17 @@ pub fn build_advice_request(
         .map(|enemy| resolve_hero_display(bundle, enemy))
         .collect();
 
-    let hero = bundle.heroes.get(&resolved_hero.id);
-    let raw_core_builds = hero
-        .map(|item| {
-            item.core_builds
-                .iter()
-                .take(3)
-                .map(|build| build.items.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
-    let hero_win_rate = hero.map(|item| item.win_rate).unwrap_or(0.0);
+    let hero_win_rate = bundle
+        .heroes
+        .get(&resolved_hero.id)
+        .map(|item| item.win_rate)
+        .unwrap_or(0.0);
 
     AdviceRequest {
         hero: AdviceHero {
             name: resolved_hero.name.clone(),
             title: resolved_hero.title.clone(),
             win_rate: hero_win_rate,
-            core_builds,
         },
         picked: picked_augments,
         candidates: advice_candidates,

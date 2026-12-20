@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use hexhelper_core::{
-    AppConfig, HotkeyConfig, LlmConfig, LlmProfile, Protocol, ReasoningEffort,
+    AppConfig, ItemDataSource, ItemHudMode, LlmConfig, LlmProfile, Protocol, ReasoningEffort,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +41,11 @@ pub struct SettingsView {
     pub timeout_ms: u64,
     pub profiles: Vec<ProfileView>,
     pub templates: Vec<ProfileTemplate>,
-    pub hotkeys: HotkeyConfig,
+    pub item_source: ItemDataSource,
+    pub item_hud_mode: ItemHudMode,
+    pub item_hud_enabled: bool,
+    pub item_hud_always_show: bool,
+    pub card_hud_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,7 +76,6 @@ pub struct SaveSettingsRequest {
     pub active_profile: String,
     pub timeout_ms: u64,
     pub profiles: Vec<ProfileInput>,
-    pub hotkeys: HotkeyConfig,
 }
 
 pub fn protocol_templates() -> Vec<ProfileTemplate> {
@@ -135,7 +138,11 @@ pub fn build_settings_view(loaded: &LoadedConfig) -> SettingsView {
         timeout_ms: loaded.config.llm.timeout_ms,
         profiles,
         templates: protocol_templates(),
-        hotkeys: loaded.config.hotkeys.clone(),
+        item_source: loaded.config.item_source,
+        item_hud_mode: loaded.config.item_hud_mode,
+        item_hud_enabled: loaded.config.item_hud_enabled,
+        item_hud_always_show: loaded.config.item_hud_always_show,
+        card_hud_enabled: loaded.config.card_hud_enabled,
     }
 }
 
@@ -206,18 +213,6 @@ pub fn apply_settings(
     if !profiles.contains_key(&active_profile) {
         return Err(format!("active_profile '{active_profile}' 不在配置列表中"));
     }
-    let hotkeys = HotkeyConfig {
-        trigger_analyze: request.hotkeys.trigger_analyze.trim().to_string(),
-        toggle_click_through: if request.hotkeys.toggle_click_through.trim().is_empty() {
-            loaded.config.hotkeys.toggle_click_through.clone()
-        } else {
-            request.hotkeys.toggle_click_through.trim().to_string()
-        },
-        toggle_visibility: request.hotkeys.toggle_visibility.trim().to_string(),
-    };
-    if hotkeys.trigger_analyze.is_empty() || hotkeys.toggle_visibility.is_empty() {
-        return Err("全局热键不能为空".to_string());
-    }
 
     Ok(AppConfig {
         llm: LlmConfig {
@@ -226,7 +221,12 @@ pub fn apply_settings(
             timeout_ms: request.timeout_ms,
             profiles,
         },
-        hotkeys,
+        // 前端保存 AI 设置时不携带 HUD 字段，沿用磁盘配置中的当前值。
+        item_source: loaded.config.item_source,
+        item_hud_mode: loaded.config.item_hud_mode,
+        item_hud_enabled: loaded.config.item_hud_enabled,
+        item_hud_always_show: loaded.config.item_hud_always_show,
+        card_hud_enabled: loaded.config.card_hud_enabled,
         auto_detect: request.auto_detect.unwrap_or(loaded.config.auto_detect),
     })
 }
@@ -269,6 +269,12 @@ mod tests {
             .profiles
             .iter()
             .all(|profile| profile.api_key_masked == "未配置"));
+        // 未配置 HUD 字段时使用核心层默认值。
+        assert_eq!(view.item_source, ItemDataSource::Aramhex);
+        assert_eq!(view.item_hud_mode, ItemHudMode::Full);
+        assert!(view.item_hud_enabled);
+        assert!(!view.item_hud_always_show);
+        assert!(view.card_hud_enabled);
     }
 
     #[test]
@@ -294,7 +300,12 @@ mod tests {
                         "model": "qwen"
                     }
                 }
-            }
+            },
+            "item_source": "tencent",
+            "item_hud_mode": "compact",
+            "item_hud_enabled": false,
+            "item_hud_always_show": true,
+            "card_hud_enabled": false
         }"#;
         let loaded = loaded_from(text);
         let request = SaveSettingsRequest {
@@ -326,11 +337,6 @@ mod tests {
                     timeout_ms: None,
                 },
             ],
-            hotkeys: HotkeyConfig {
-                trigger_analyze: " F8 ".to_string(),
-                toggle_click_through: "F9".to_string(),
-                toggle_visibility: "F10".to_string(),
-            },
         };
         let config = apply_settings(&loaded, &request).unwrap();
         let p1 = &config.llm.profiles["p1"];
@@ -341,10 +347,27 @@ mod tests {
         assert_eq!(p1.timeout_ms, Some(3000));
         assert_eq!(p1.extra_headers.get("X-Test").map(String::as_str), Some("keep"));
         assert_eq!(config.llm.timeout_ms, 6000);
-        assert_eq!(config.hotkeys.trigger_analyze, "F8");
+        // 保存 AI 设置时保留磁盘上的 HUD 设置。
+        assert_eq!(config.item_source, ItemDataSource::Tencent);
+        assert_eq!(config.item_hud_mode, ItemHudMode::Compact);
+        assert!(!config.item_hud_enabled);
+        assert!(config.item_hud_always_show);
+        assert!(!config.card_hud_enabled);
         let p2 = &config.llm.profiles["p2"];
         assert_eq!(p2.api_key, "");
         assert_eq!(p2.max_tokens, 2048);
+
+        let view = build_settings_view(&LoadedConfig {
+            config: config.clone(),
+            path: None,
+            source: "test".to_string(),
+            save_path: std::path::PathBuf::from("config.json"),
+        });
+        assert_eq!(view.item_source, ItemDataSource::Tencent);
+        assert_eq!(view.item_hud_mode, ItemHudMode::Compact);
+        assert!(!view.item_hud_enabled);
+        assert!(view.item_hud_always_show);
+        assert!(!view.card_hud_enabled);
 
         let mut update_key = request.clone();
         update_key.profiles[0].api_key = Some(" new-secret ".to_string());

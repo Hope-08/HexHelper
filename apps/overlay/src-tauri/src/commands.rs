@@ -1,12 +1,12 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use hexhelper_core::{HotkeyConfig, LlmClient, Protocol};
+use hexhelper_core::{AppConfig, ItemDataSource, ItemHudMode, LlmClient, Protocol};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::analysis::HudThemePayload;
-use crate::hotkeys;
+use crate::analysis::{HudThemePayload, ItemComparisonView};
 use crate::models_api::{fetch_remote_models, ListModelsRequest};
 use crate::portable::{load_config, save_config};
 use crate::service::{self, status_view, StatusView, SyncCheckResult};
@@ -16,7 +16,6 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Serialize)]
 pub struct Bootstrap {
     pub portable_root: String,
-    pub hotkeys: HotkeyConfig,
     pub auto_detect: bool,
     pub hud_theme: String,
     pub status: StatusView,
@@ -31,11 +30,20 @@ pub struct TestConnectionResult {
     pub elapsed_ms: u64,
 }
 
+fn update_config(
+    state: &AppState,
+    update: impl FnOnce(&mut AppConfig),
+) -> Result<(), String> {
+    let mut loaded = load_config(&state.config_dir)?;
+    update(&mut loaded.config);
+    save_config(&state.config_dir, &loaded.config)?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
     Bootstrap {
         portable_root: state.root.display().to_string(),
-        hotkeys: state.hotkeys.lock().unwrap().clone(),
         auto_detect: state.auto_detect.load(Ordering::SeqCst),
         hud_theme: state.hud_theme.lock().unwrap().clone(),
         status: status_view(&state),
@@ -53,23 +61,110 @@ pub fn set_auto_detect(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    update_config(state.inner(), |config| config.auto_detect = enabled)?;
     state.auto_detect.store(enabled, Ordering::SeqCst);
     if !enabled {
         service::hide_hud(&app);
+        service::hide_item_hud(&app);
         service::update_watcher_status(
             &app,
             &state,
             "paused",
-            "自动识别已暂停，可按快捷键手动识别",
+            "已暂停",
         );
     } else {
-        service::update_watcher_status(&app, &state, "idle", "后台待命，等待进入海克斯大乱斗");
-    }
-    if let Ok(mut loaded) = load_config(&state.config_dir) {
-        loaded.config.auto_detect = enabled;
-        let _ = save_config(&state.config_dir, &loaded.config);
+        service::update_watcher_status(&app, &state, "idle", "等待进入海克斯大乱斗");
     }
     Ok(enabled)
+}
+
+#[tauri::command]
+pub fn set_item_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<(), String> {
+    let parsed = match source.trim() {
+        "aramhex" => ItemDataSource::Aramhex,
+        "tencent" => ItemDataSource::Tencent,
+        other => return Err(format!("不支持的装备数据源：{other}")),
+    };
+    update_config(state.inner(), |config| config.item_source = parsed)?;
+    *state.item_source.lock().unwrap() = parsed;
+    if parsed == ItemDataSource::Tencent
+        && state
+            .current_tencent_cache()
+            .is_none_or(|cache| cache.heroes.is_empty())
+    {
+        let app_clone = app.clone();
+        let state_clone = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            match service::check_and_sync_tencent(&app_clone, &state_clone, true).await {
+                Ok(outcome) => tracing::info!("切换腾讯源后同步: {}", outcome.message),
+                Err(error) => tracing::warn!("切换腾讯源后同步腾讯装备数据失败: {error}"),
+            }
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_item_hud_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
+    let parsed = match mode.trim() {
+        "full" => ItemHudMode::Full,
+        "compact" => ItemHudMode::Compact,
+        other => return Err(format!("不支持的装备 HUD 模式：{other}")),
+    };
+    update_config(state.inner(), |config| config.item_hud_mode = parsed)?;
+    *state.item_hud_mode.lock().unwrap() = parsed;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_item_hud_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    update_config(state.inner(), |config| config.item_hud_enabled = enabled)?;
+    state.item_hud_enabled.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        service::hide_item_hud(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_item_hud_always_show(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    update_config(state.inner(), |config| {
+        config.item_hud_always_show = enabled;
+    })?;
+    state
+        .item_hud_always_show
+        .store(enabled, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_card_hud_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    update_config(state.inner(), |config| config.card_hud_enabled = enabled)?;
+    state.card_hud_enabled.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        service::hide_hud(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_item_comparison(state: State<'_, AppState>) -> ItemComparisonView {
+    service::build_item_comparison(state.inner())
 }
 
 #[tauri::command]
@@ -99,8 +194,17 @@ pub fn preview_hud(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn trigger_manual_analyze(app: AppHandle) -> Result<(), String> {
-    service::trigger_manual_analysis(&app)
+pub fn preview_item_hud(app: AppHandle) -> Result<(), String> {
+    service::trigger_item_hud_preview(&app)
+}
+
+#[tauri::command]
+pub async fn resolve_item_icons(
+    state: State<'_, AppState>,
+    names: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let store = state.item_icons.clone();
+    Ok(store.resolve(names).await)
 }
 
 #[tauri::command]
@@ -111,20 +215,14 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> 
 
 #[tauri::command]
 pub async fn save_settings(
-    app: AppHandle,
     state: State<'_, AppState>,
     request: SaveSettingsRequest,
 ) -> Result<SettingsView, String> {
     let existing = load_config(&state.config_dir)?;
     let config = apply_settings(&existing, &request)?;
-    hotkeys::validate_hotkeys(&config.hotkeys)?;
     save_config(&state.config_dir, &config)?;
-    state.auto_detect.store(config.auto_detect, Ordering::SeqCst);
+    state.sync_settings_from_config(&config);
     state.ai_cache.lock().unwrap().clear();
-    *state.hotkeys.lock().unwrap() = config.hotkeys.clone();
-    if let Err(error) = hotkeys::register_hotkeys(&app, &config.hotkeys) {
-        return Err(format!("配置已保存，但热键注册失败：{error}"));
-    }
     let loaded = load_config(&state.config_dir)?;
     Ok(build_settings_view(&loaded))
 }
@@ -237,26 +335,6 @@ pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn save_hotkeys(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    hotkeys_input: HotkeyConfig,
-) -> Result<HotkeyConfig, String> {
-    let mut loaded = load_config(&state.config_dir)?;
-    let next = HotkeyConfig {
-        trigger_analyze: hotkeys_input.trigger_analyze.trim().to_string(),
-        toggle_click_through: loaded.config.hotkeys.toggle_click_through.clone(),
-        toggle_visibility: hotkeys_input.toggle_visibility.trim().to_string(),
-    };
-    hotkeys::validate_hotkeys(&next)?;
-    loaded.config.hotkeys = next.clone();
-    save_config(&state.config_dir, &loaded.config)?;
-    *state.hotkeys.lock().unwrap() = next.clone();
-    hotkeys::register_hotkeys(&app, &next)?;
-    Ok(next)
-}
-
-#[tauri::command]
 pub async fn list_models(
     state: State<'_, AppState>,
     request: ListModelsRequest,
@@ -294,5 +372,5 @@ pub async fn check_sync_data(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<SyncCheckResult, String> {
-    service::check_and_sync_bundle(&app, state.inner(), force.unwrap_or(false)).await
+    service::check_and_sync_all(&app, state.inner(), force.unwrap_or(false)).await
 }

@@ -8,6 +8,7 @@ pub mod layout;
 pub mod ocr;
 pub mod ocr_download;
 pub mod pipeline;
+pub mod shop;
 pub mod synthetic;
 pub mod window;
 pub mod window_capture;
@@ -32,6 +33,7 @@ pub use pipeline::{
     match_slots_to_bundle, recognize_auto, recognize_layout, recognize_layout_band,
     recognize_offer_band, recognized_from_auto, AutoRecognizeResult, MatchedSlot, RecognizedSlot,
 };
+pub use shop::{detect_shop_open, probe_shop_open, shop_search_rect, ShopGate};
 pub use synthetic::{render_augment_screenshot, SAMPLE_AUGMENT_NAMES};
 pub use window::{
     client_area_from_hwnd, cursor_screen_pos, find_lol_window, is_lol_foreground, ClientArea,

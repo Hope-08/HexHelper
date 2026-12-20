@@ -4,14 +4,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexhelper_capture::{
-    ensure_ocr_assets, match_slots_to_bundle, ocr_assets_status, recognize_auto,
-    recognize_offer_band, recognized_from_auto, ClientArea, MatchedSlot, OnnxOcrDetEngine,
-    OnnxOcrEngine, PixelRect, RecognizedSlot, OCR_DET_MODEL_FILE, OCR_DICT_FILE, OCR_MODEL_FILE,
+    client_area_from_hwnd, ensure_ocr_assets, find_lol_window, is_lol_foreground,
+    match_slots_to_bundle, ocr_assets_status, recognize_auto, ClientArea, MatchedSlot,
+    OnnxOcrDetEngine, OnnxOcrEngine, PixelRect, RecognizedSlot, OCR_DET_MODEL_FILE, OCR_DICT_FILE,
+    OCR_MODEL_FILE,
 };
 use hexhelper_core::{
-    build_advice_request, build_local_summary, fetch_latest_meta, localize_core_builds,
-    name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero, sync_and_save,
-    CandidateScore, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, SyncSource,
+    build_advice_request, build_local_summary, fetch_latest_meta, fetch_tencent_cache,
+    name_similarity, normalize_name, rank_candidates, resolve_augment, resolve_hero,
+    resolve_tencent_item_name, save_tencent_cache_atomic, sync_and_save, CandidateScore,
+    ItemDataSource, ItemHudMode, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, SyncSource,
+    TencentHeroItems, TencentItemCache, ITEM_LOW_SAMPLE_GAMES, ITEM_RANKING_VERSION,
+    TENCENT_CACHE_SCHEMA_VERSION,
 };
 use hexhelper_lol_api::{
     GameStateSource, LiveClientApiSource, LiveMatchContext, ReadOnlyLcuSource,
@@ -23,8 +27,9 @@ use tauri::{
 };
 
 use crate::analysis::{
-    plan_smart_layer, AppNoticePayload, FastHeroView, FastLayerPayload, OcrSlotView,
-    SmartLayerPayload, SmartPlan, WatcherStatusPayload,
+    plan_smart_layer, AppNoticePayload, FastHeroView, FastLayerPayload, ItemComparisonView,
+    ItemHudCoreRow, ItemHudPayload, ItemHudTopItem, OcrSlotView, SmartLayerPayload, SmartPlan,
+    WatcherStatusPayload,
 };
 use crate::portable::{load_config, pick_config_read_path};
 use crate::state::AppState;
@@ -33,8 +38,17 @@ use crate::win32_ext::{
 };
 
 pub const HUD_BASE_WIDTH: f64 = 1080.0;
-pub const HUD_BASE_HEIGHT: f64 = 114.0;
-pub const HUD_BASE_TOP_Y: f64 = 70.0;
+/// 窗口最大高度：面板最小 114，AI 底栏 2–3 行时面板贴底向上扩展至最多 148。
+pub const HUD_BASE_HEIGHT: f64 = 148.0;
+/// 1080p 基准顶边 36，窗口底边保持 184，底栏换行时整块卡片向上移动而不遮挡卡牌。
+pub const HUD_BASE_TOP_Y: f64 = 36.0;
+pub const ITEM_HUD_FULL_BASE_WIDTH: f64 = 400.0;
+pub const ITEM_HUD_FULL_BASE_HEIGHT: f64 = 560.0;
+pub const ITEM_HUD_COMPACT_BASE_WIDTH: f64 = 380.0;
+pub const ITEM_HUD_COMPACT_BASE_HEIGHT: f64 = 440.0;
+const ITEM_HUD_TOP_MARGIN_RATIO: f64 = 0.18;
+/// 本地腾讯缓存仍新鲜时跳过自动全量抓取，避免短时间内反复重启/重试触发腾讯接口 WAF。
+const TENCENT_CACHE_FRESH_SECS: u64 = 3600;
 pub const MAIN_BASE_WIDTH: f64 = 780.0;
 pub const MAIN_BASE_HEIGHT: f64 = 622.0;
 pub const MAIN_MIN_SCALE: f64 = 1.0;
@@ -51,6 +65,10 @@ pub struct StatusView {
     pub augment_count: usize,
     pub ocr_ready: bool,
     pub det_ready: bool,
+    pub tencent_ready: bool,
+    pub tencent_date: Option<String>,
+    pub tencent_hero_count: usize,
+    pub tencent_error: Option<String>,
     pub portable_root: String,
     pub config_source: String,
     pub watcher: WatcherStatusPayload,
@@ -83,6 +101,16 @@ pub fn status_view(state: &AppState) -> StatusView {
         .and_then(|path| path.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "内置默认".to_string());
     let watcher = state.watcher_status.lock().unwrap().clone();
+    let tencent_cache = state.current_tencent_cache();
+    let (tencent_ready, tencent_date, tencent_hero_count) = match tencent_cache.as_ref() {
+        Some(cache) => (
+            !cache.heroes.is_empty(),
+            (!cache.data_date.trim().is_empty()).then(|| cache.data_date.clone()),
+            cache.heroes.len(),
+        ),
+        None => (false, None, 0),
+    };
+    let tencent_error = state.tencent_error.lock().unwrap().clone();
     StatusView {
         bundle_ready: bundle.is_some(),
         bundle_error,
@@ -93,6 +121,10 @@ pub fn status_view(state: &AppState) -> StatusView {
         augment_count,
         ocr_ready: ocr.ready,
         det_ready: ocr.det_ready,
+        tencent_ready,
+        tencent_date,
+        tencent_hero_count,
+        tencent_error,
         portable_root: state.root.display().to_string(),
         config_source,
         watcher,
@@ -272,40 +304,12 @@ pub fn hide_hud_immediate(app: &AppHandle) {
     }
 }
 
-/// 根据窗口当前可见性更新手动隐藏标记，返回切换后是否应显示 HUD。
-fn apply_hud_toggle_state(manual_hidden: &std::sync::atomic::AtomicBool, window_visible: bool) -> bool {
-    if window_visible {
-        manual_hidden.store(true, Ordering::SeqCst);
-        false
-    } else {
-        manual_hidden.store(false, Ordering::SeqCst);
-        true
-    }
-}
-
-pub fn toggle_hud_visibility(app: &AppHandle) -> Result<bool, String> {
-    let window = hud_window(app).ok_or_else(|| "未找到局内悬浮窗".to_string())?;
-    let state = app.state::<AppState>();
-    let visible = is_hud_window_visible(&window);
-    let should_show = apply_hud_toggle_state(&state.hud_manual_hidden, visible);
-    if !should_show {
-        // F10 主动隐藏直接收起窗口，不派发 hud-hide，保留当前卡片内容供再次显示。
-        hide_hud_immediate(app);
-        Ok(false)
-    } else {
-        state.preview_seq.fetch_add(1, Ordering::SeqCst);
-        show_hud_no_activate(&window);
-        let _ = app.emit("hud-show", ());
-        Ok(true)
-    }
-}
-
-/// 严格按游戏客户区高度 H 为基准等比缩放定位（1080p 基准：1080×104 悬停于 Y=77）：
+/// 严格按游戏客户区高度 H 为基准等比缩放定位（1080p 基准：窗口 1080×148，顶边 36、底边 184）：
 ///   s = clientH / 1080
 ///   hudW = round(base_width * s)（水平居中；四选一时 base_width 按卡片节距加宽）
-///   hudH = round(104 * s)
-///   hudY = clientY + round(77 * s)（底边 181*s，距卡顶 195*s 稳留 14*s 净空）
-/// 返回前端 base_width×104 一倍画板所需的 CSS transform scale 系数。
+///   hudH = round(148 * s)
+///   hudY = clientY + round(36 * s)（面板贴底渲染：单行底栏时面板高 114、顶边仍是 70；多行时向上扩展）
+/// 返回前端 base_width×148 画板所需的 CSS transform scale 系数。
 pub fn compute_hud_geometry(
     client_area: &ClientArea,
     dpi_scale: f64,
@@ -438,7 +442,6 @@ fn apply_hud_geometry(
 }
 
 /// 将局内 HUD 精确等比定位在游戏海克斯选卡卡片正上方，返回前端 CSS 缩放系数。
-/// 用户手动隐藏（F10）期间只更新尺寸/位置/数据，不自动显示窗口。
 pub fn position_hud_above_cards(
     app: &AppHandle,
     client_area: &ClientArea,
@@ -448,14 +451,11 @@ pub fn position_hud_above_cards(
         return 1.0;
     };
     let state = app.state::<AppState>().inner().clone();
-    let manual_hidden = state.hud_manual_hidden.load(Ordering::SeqCst);
-    if !manual_hidden {
-        state.preview_seq.fetch_add(1, Ordering::SeqCst);
-    }
+    state.preview_seq.fetch_add(1, Ordering::SeqCst);
     let dpi = window.scale_factor().unwrap_or(1.0);
     let (phys_w, phys_h, x, y, css_scale) =
         compute_hud_geometry_above_cards(client_area, dpi, rects);
-    apply_hud_geometry(&window, phys_w, phys_h, x, y, !manual_hidden);
+    apply_hud_geometry(&window, phys_w, phys_h, x, y, true);
     css_scale
 }
 
@@ -485,9 +485,640 @@ pub fn position_hud_center_top(app: &AppHandle) -> f64 {
     };
     let dpi = monitor.scale_factor();
     let (phys_w, phys_h, x, y, css_scale) = compute_hud_geometry(&area, dpi);
-    // 主动预览允许显示窗口，但不修改 hud_manual_hidden 标记。
     apply_hud_geometry(&window, phys_w, phys_h, x, y, true);
     css_scale
+}
+
+pub fn item_hud_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("item-hud")
+}
+
+pub fn init_item_hud_window(app: &AppHandle) {
+    if let Some(window) = item_hud_window(app) {
+        configure_hud_window_no_activate(&window);
+        hide_hud_window(&window);
+    }
+}
+
+/// 装备 HUD 几何：完整版基准 400×560、紧凑版基准 380×440，按客户区高度缩放并贴右上方，避开左侧商店。
+pub fn compute_item_hud_geometry(
+    client_area: &ClientArea,
+    dpi_scale: f64,
+    mode: ItemHudMode,
+) -> (u32, u32, i32, i32, f64) {
+    let (base_width, base_height) = match mode {
+        ItemHudMode::Full => (ITEM_HUD_FULL_BASE_WIDTH, ITEM_HUD_FULL_BASE_HEIGHT),
+        ItemHudMode::Compact => (ITEM_HUD_COMPACT_BASE_WIDTH, ITEM_HUD_COMPACT_BASE_HEIGHT),
+    };
+    let s = (client_area.height as f64 / 1080.0).max(0.45);
+    let raw_w = base_width * s;
+    let max_w = (client_area.width as f64 - 16.0).max(base_width * 0.45);
+    let effective_s = if raw_w > max_w {
+        max_w / base_width
+    } else {
+        s
+    };
+    let phys_w = (base_width * effective_s).round() as u32;
+    let phys_h = (base_height * effective_s).round() as u32;
+    let top_margin = (client_area.height as f64 * ITEM_HUD_TOP_MARGIN_RATIO).round() as i32;
+    let max_x = client_area.screen_x + (client_area.width as i32 - phys_w as i32).max(0);
+    // 窗口直接贴齐客户区右边缘；画板自带 12px 透明安全边距，视觉上保留呼吸空间。
+    let x = (client_area.screen_x + client_area.width as i32 - phys_w as i32)
+        .clamp(client_area.screen_x, max_x);
+    let max_y = client_area.screen_y + (client_area.height as i32 - phys_h as i32).max(0);
+    let y = (client_area.screen_y + top_margin).clamp(client_area.screen_y, max_y);
+    let safe_dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let css_scale = (phys_w as f64 / safe_dpi) / base_width;
+    (phys_w, phys_h, x, y, css_scale)
+}
+
+fn apply_item_hud_geometry(
+    app: &AppHandle,
+    client_area: &ClientArea,
+    allow_show: bool,
+    mode: ItemHudMode,
+) -> f64 {
+    let Some(window) = item_hud_window(app) else {
+        return 1.0;
+    };
+    let dpi = window.scale_factor().unwrap_or(1.0);
+    let (phys_w, phys_h, x, y, css_scale) = compute_item_hud_geometry(client_area, dpi, mode);
+    apply_hud_geometry(&window, phys_w, phys_h, x, y, allow_show);
+    css_scale
+}
+
+pub fn position_item_hud(app: &AppHandle, client_area: &ClientArea) -> f64 {
+    let state = app.state::<AppState>().inner().clone();
+    let mode = *state.item_hud_mode.lock().unwrap();
+    apply_item_hud_geometry(app, client_area, true, mode)
+}
+
+fn fallback_item_hud_area(window: &WebviewWindow) -> Option<ClientArea> {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())?;
+    Some(ClientArea {
+        screen_x: monitor.position().x,
+        screen_y: monitor.position().y,
+        width: monitor.size().width,
+        height: monitor.size().height,
+        window_x: monitor.position().x,
+        window_y: monitor.position().y,
+        window_width: monitor.size().width,
+        window_height: monitor.size().height,
+    })
+}
+
+fn current_item_hud_area(app: &AppHandle) -> Option<ClientArea> {
+    if is_lol_foreground() {
+        if let Ok(area) = find_lol_window().and_then(|hwnd| client_area_from_hwnd(hwnd)) {
+            return Some(area);
+        }
+    }
+    item_hud_window(app).and_then(|window| fallback_item_hud_area(&window))
+}
+
+pub fn item_source_key(source: ItemDataSource) -> &'static str {
+    match source {
+        ItemDataSource::Aramhex => "aramhex",
+        ItemDataSource::Tencent => "tencent",
+    }
+}
+
+pub fn item_hud_mode_key(mode: ItemHudMode) -> &'static str {
+    match mode {
+        ItemHudMode::Full => "full",
+        ItemHudMode::Compact => "compact",
+    }
+}
+
+/// 从 snapshot_at（如 2026-12-18T01:00:00+08:00）提取 YYYY-MM-DD，无法识别返回空串。
+fn snapshot_date(snapshot_at: Option<&str>) -> String {
+    let raw = snapshot_at.unwrap_or("").trim();
+    let date = raw.split(['T', ' ']).next().unwrap_or("");
+    let bytes = date.as_bytes();
+    if bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..].iter().all(u8::is_ascii_digit)
+    {
+        date.to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn build_item_hud_payload_for_source(
+    bundle: &KnowledgeBundle,
+    tencent_cache: Option<&TencentItemCache>,
+    hero_query: &str,
+    source: ItemDataSource,
+    mode: ItemHudMode,
+) -> Option<ItemHudPayload> {
+    let hero_query = hero_query.trim();
+    if hero_query.is_empty() {
+        return None;
+    }
+    let resolved = resolve_hero(bundle, hero_query)?;
+    let hero_info = bundle.heroes.get(&resolved.id);
+    let hero_name = hero_info
+        .map(|hero| {
+            if hero.title.trim().is_empty() {
+                hero.name.clone()
+            } else {
+                format!("{} · {}", hero.title.trim(), hero.name)
+            }
+        })
+        .unwrap_or_else(|| resolved.name.clone());
+
+    match source {
+        ItemDataSource::Aramhex => {
+            let source_label = "aramhex-data".to_string();
+            let band_label = "前5%".to_string();
+            let data_date = snapshot_date(bundle.meta.snapshot_at.as_deref());
+            if bundle.hero_top_items.is_empty() {
+                return Some(ItemHudPayload {
+                    hero_name,
+                    source,
+                    source_label,
+                    band_label,
+                    data_date,
+                    mode,
+                    tag: "同步中".to_string(),
+                    syncing: true,
+                    cores: Vec::new(),
+                    top10: Vec::new(),
+                });
+            }
+            let cores = hero_info
+                .map(|hero| {
+                    hero.core_builds
+                        .iter()
+                        .filter_map(|build| {
+                            let items: Vec<String> = build
+                                .items
+                                .iter()
+                                .map(|id| {
+                                    bundle
+                                        .items
+                                        .get(id)
+                                        .cloned()
+                                        .unwrap_or_else(|| id.clone())
+                                })
+                                .collect();
+                            if items.is_empty() {
+                                return None;
+                            }
+                            let win_rate = if build.win > 0.0 {
+                                build.win
+                            } else if build.games > 0 {
+                                build.wins as f64 / build.games as f64
+                            } else {
+                                0.0
+                            };
+                            Some(ItemHudCoreRow {
+                                rank: 0,
+                                items,
+                                win_rate,
+                                games: Some(build.games),
+                                pick_rate: (build.pick > 0.0).then_some(build.pick),
+                                low_sample: build.games < ITEM_LOW_SAMPLE_GAMES,
+                                low_share: false,
+                            })
+                        })
+                        .take(3)
+                        .enumerate()
+                        .map(|(index, mut row)| {
+                            row.rank = index + 1;
+                            row
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let top10 = bundle
+                .hero_top_items
+                .get(&resolved.id)
+                .into_iter()
+                .flatten()
+                .filter_map(|stat| {
+                    let name = bundle.items.get(&stat.item_id)?.clone();
+                    Some(ItemHudTopItem {
+                        rank: 0,
+                        item_id: stat.item_id.clone(),
+                        name,
+                        win_rate: stat.win_rate,
+                        games: Some(stat.games),
+                        pick_rate: None,
+                        low_sample: stat.low_sample,
+                        low_share: false,
+                    })
+                })
+                .take(10)
+                .enumerate()
+                .map(|(index, mut item)| {
+                    item.rank = index + 1;
+                    item
+                })
+                .collect();
+            Some(ItemHudPayload {
+                hero_name,
+                source,
+                source_label,
+                band_label,
+                data_date,
+                mode,
+                tag: "核心推荐".to_string(),
+                syncing: false,
+                cores,
+                top10,
+            })
+        }
+        ItemDataSource::Tencent => {
+            let source_label = "腾讯国服".to_string();
+            let band_label = "全分段".to_string();
+            let Some(hero_data) =
+                tencent_cache.and_then(|cache| cache.heroes.get(&resolved.id))
+            else {
+                let data_date = tencent_cache
+                    .map(|cache| cache.data_date.clone())
+                    .unwrap_or_default();
+                return Some(ItemHudPayload {
+                    hero_name,
+                    source,
+                    source_label,
+                    band_label,
+                    data_date,
+                    mode,
+                    tag: "同步中".to_string(),
+                    syncing: true,
+                    cores: Vec::new(),
+                    top10: Vec::new(),
+                });
+            };
+            let data_date = if hero_data.data_date.trim().is_empty() {
+                tencent_cache
+                    .map(|cache| cache.data_date.clone())
+                    .unwrap_or_default()
+            } else {
+                hero_data.data_date.clone()
+            };
+            let cores = hero_data
+                .cores
+                .iter()
+                .take(5)
+                .enumerate()
+                .map(|(index, route)| ItemHudCoreRow {
+                    rank: index + 1,
+                    items: route
+                        .items
+                        .iter()
+                        .map(|id| resolve_tencent_item_name(id, &bundle.items))
+                        .collect(),
+                    win_rate: route.win_rate,
+                    games: None,
+                    pick_rate: Some(route.show_rate),
+                    low_sample: false,
+                    low_share: route.low_share,
+                })
+                .collect();
+            let top10 = hero_data
+                .top_items
+                .iter()
+                .take(10)
+                .enumerate()
+                .map(|(index, stat)| ItemHudTopItem {
+                    rank: index + 1,
+                    item_id: stat.item_id.clone(),
+                    name: resolve_tencent_item_name(&stat.item_id, &bundle.items),
+                    win_rate: stat.win_rate,
+                    games: None,
+                    pick_rate: Some(stat.show_rate),
+                    low_sample: false,
+                    low_share: stat.low_share,
+                })
+                .collect();
+            Some(ItemHudPayload {
+                hero_name,
+                source,
+                source_label,
+                band_label,
+                data_date,
+                mode,
+                tag: "核心推荐".to_string(),
+                syncing: false,
+                cores,
+                top10,
+            })
+        }
+    }
+}
+
+pub fn build_item_hud_payload(
+    state: &AppState,
+    bundle: &KnowledgeBundle,
+    context: &LiveMatchContext,
+) -> Option<ItemHudPayload> {
+    let hero_query = context.hero.as_deref()?.trim();
+    if hero_query.is_empty() {
+        return None;
+    }
+    let source = *state.item_source.lock().unwrap();
+    let mode = *state.item_hud_mode.lock().unwrap();
+    let cache = state.current_tencent_cache();
+    build_item_hud_payload_for_source(bundle, cache.as_deref(), hero_query, source, mode)
+}
+
+pub fn build_item_comparison_view(
+    bundle: Option<&KnowledgeBundle>,
+    tencent_cache: Option<&TencentItemCache>,
+    hero_query: Option<&str>,
+) -> ItemComparisonView {
+    let (Some(bundle), Some(hero_query)) = (
+        bundle,
+        hero_query.map(str::trim).filter(|query| !query.is_empty()),
+    ) else {
+        return ItemComparisonView {
+            hero_name: None,
+            aramhex: None,
+            tencent: None,
+        };
+    };
+    let aramhex = build_item_hud_payload_for_source(
+        bundle,
+        None,
+        hero_query,
+        ItemDataSource::Aramhex,
+        ItemHudMode::Full,
+    );
+    let tencent = build_item_hud_payload_for_source(
+        bundle,
+        tencent_cache,
+        hero_query,
+        ItemDataSource::Tencent,
+        ItemHudMode::Full,
+    );
+    let hero_name = aramhex
+        .as_ref()
+        .or(tencent.as_ref())
+        .map(|payload| payload.hero_name.clone());
+    ItemComparisonView {
+        hero_name,
+        aramhex,
+        tencent,
+    }
+}
+
+pub fn build_item_comparison(state: &AppState) -> ItemComparisonView {
+    let bundle = state.current_bundle();
+    let cache = state.current_tencent_cache();
+    let hero = state.last_hero.lock().unwrap().clone();
+    build_item_comparison_view(bundle.as_deref(), cache.as_deref(), hero.as_deref())
+}
+
+pub fn item_hud_icon_names(payload: &ItemHudPayload) -> Vec<String> {
+    let mut names = Vec::new();
+    for row in &payload.cores {
+        for item in &row.items {
+            if !names.contains(item) {
+                names.push(item.clone());
+            }
+        }
+    }
+    for item in &payload.top10 {
+        if !names.contains(&item.name) {
+            names.push(item.name.clone());
+        }
+    }
+    names
+}
+
+/// 收集知识库里所有英雄核心路线与单件 Top 装备名称，供启动后后台预热图标缓存。
+pub fn bundle_item_icon_names(bundle: &KnowledgeBundle) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push = |name: &str| {
+        if !name.trim().is_empty() && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    };
+    for hero in bundle.heroes.values() {
+        for build in &hero.core_builds {
+            for item_id in &build.items {
+                if let Some(name) = bundle.items.get(item_id) {
+                    push(name);
+                }
+            }
+        }
+    }
+    for stats in bundle.hero_top_items.values() {
+        for stat in stats {
+            if let Some(name) = bundle.items.get(&stat.item_id) {
+                push(name);
+            }
+        }
+    }
+    names
+}
+
+fn cancel_item_hud_preview(state: &AppState) {
+    state.item_hud_preview_active.store(false, Ordering::SeqCst);
+    state.item_hud_preview_seq.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 发布真实装备数据；成功构建并显示返回 true，预览会被取消。
+pub fn publish_item_hud(
+    app: &AppHandle,
+    state: &AppState,
+    bundle: &KnowledgeBundle,
+    context: &LiveMatchContext,
+    client_area: &ClientArea,
+) -> bool {
+    let Some(payload) = build_item_hud_payload(state, bundle, context) else {
+        return false;
+    };
+    cancel_item_hud_preview(state);
+    let _ = app.emit("item-hud-data", payload);
+    position_item_hud(app, client_area);
+    true
+}
+
+pub fn hide_item_hud_immediate(app: &AppHandle) {
+    if let Some(window) = item_hud_window(app) {
+        hide_hud_window(&window);
+    }
+}
+
+pub fn hide_item_hud(app: &AppHandle) {
+    cancel_item_hud_preview(app.state::<AppState>().inner());
+    let _ = app.emit("item-hud-hide", ());
+    hide_item_hud_immediate(app);
+}
+
+pub fn clear_item_hud(app: &AppHandle) {
+    cancel_item_hud_preview(app.state::<AppState>().inner());
+    let _ = app.emit("item-hud-clear", ());
+    hide_item_hud_immediate(app);
+}
+
+pub fn preview_item_hud_payload(source: ItemDataSource, mode: ItemHudMode) -> ItemHudPayload {
+    let is_tencent = source == ItemDataSource::Tencent;
+    let (source_label, band_label) = match source {
+        ItemDataSource::Aramhex => ("aramhex-data", "前5%"),
+        ItemDataSource::Tencent => ("腾讯国服", "全分段"),
+    };
+    let names = |items: &[&str]| items.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+    let cores = if is_tencent {
+        vec![
+            ItemHudCoreRow {
+                rank: 1,
+                items: names(&["卢登的回声", "灭世者的死亡之帽", "虚空之杖"]),
+                win_rate: 0.552,
+                games: None,
+                pick_rate: Some(0.184),
+                low_sample: false,
+                low_share: false,
+            },
+            ItemHudCoreRow {
+                rank: 2,
+                items: names(&["莫雷洛秘典", "影焰", "中娅沙漏"]),
+                win_rate: 0.541,
+                games: None,
+                pick_rate: Some(0.096),
+                low_sample: false,
+                low_share: false,
+            },
+            ItemHudCoreRow {
+                rank: 3,
+                items: names(&["黯炎火炬", "兰德里的折磨", "灭世者的死亡之帽"]),
+                win_rate: 0.533,
+                games: None,
+                pick_rate: Some(0.021),
+                low_sample: false,
+                low_share: false,
+            },
+            ItemHudCoreRow {
+                rank: 4,
+                items: names(&["卢登的回声", "影焰", "虚空之杖"]),
+                win_rate: 0.521,
+                games: None,
+                pick_rate: Some(0.008),
+                low_sample: false,
+                low_share: true,
+            },
+            ItemHudCoreRow {
+                rank: 5,
+                items: names(&["莫雷洛秘典", "灭世者的死亡之帽", "中娅沙漏"]),
+                win_rate: 0.514,
+                games: None,
+                pick_rate: Some(0.005),
+                low_sample: false,
+                low_share: true,
+            },
+        ]
+    } else {
+        vec![
+            ItemHudCoreRow {
+                rank: 1,
+                items: names(&["卢登的回声", "灭世者的死亡之帽", "虚空之杖"]),
+                win_rate: 0.546,
+                games: Some(2057),
+                pick_rate: None,
+                low_sample: false,
+                low_share: false,
+            },
+            ItemHudCoreRow {
+                rank: 2,
+                items: names(&["莫雷洛秘典", "影焰", "中娅沙漏"]),
+                win_rate: 0.539,
+                games: Some(1420),
+                pick_rate: None,
+                low_sample: false,
+                low_share: false,
+            },
+            ItemHudCoreRow {
+                rank: 3,
+                items: names(&["黯炎火炬", "兰德里的折磨", "灭世者的死亡之帽"]),
+                win_rate: 0.528,
+                games: Some(980),
+                pick_rate: None,
+                low_sample: true,
+                low_share: false,
+            },
+        ]
+    };
+    let top10 = [
+        ("3089", "灭世者的死亡之帽", 0.558, 1842, 0.214, false),
+        ("3135", "虚空之杖", 0.549, 1530, 0.186, false),
+        ("4645", "影焰", 0.543, 1234, 0.152, false),
+        ("6655", "卢登的回声", 0.537, 2410, 0.168, false),
+        ("3165", "莫雷洛秘典", 0.541, 890, 0.071, false),
+        ("3157", "中娅沙漏", 0.532, 1180, 0.094, false),
+        ("4646", "风暴狂涌", 0.536, 640, 0.052, false),
+        ("6653", "兰德里的折磨", 0.525, 950, 0.048, false),
+        ("4628", "视界专注", 0.529, 412, 0.012, true),
+        ("3102", "女妖面纱", 0.518, 528, 0.008, true),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (item_id, name, win_rate, games, show_rate, low_tag))| ItemHudTopItem {
+            rank: index + 1,
+            item_id: item_id.to_string(),
+            name: name.to_string(),
+            win_rate,
+            games: (!is_tencent).then_some(games),
+            pick_rate: is_tencent.then_some(show_rate),
+            low_sample: !is_tencent && low_tag,
+            low_share: is_tencent && low_tag,
+        },
+    )
+    .collect();
+
+    ItemHudPayload {
+        hero_name: "黑暗之女 · 安妮".to_string(),
+        source,
+        source_label: source_label.to_string(),
+        band_label: band_label.to_string(),
+        data_date: "预览".to_string(),
+        mode,
+        tag: "核心推荐".to_string(),
+        syncing: false,
+        cores,
+        top10,
+    }
+}
+
+pub fn trigger_item_hud_preview(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>().inner().clone();
+    let seq = state.item_hud_preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    state.item_hud_preview_active.store(true, Ordering::SeqCst);
+    let source = *state.item_source.lock().unwrap();
+    let mode = *state.item_hud_mode.lock().unwrap();
+    let payload = preview_item_hud_payload(source, mode);
+    let _ = app.emit("item-hud-data", payload);
+    if let Some(area) = current_item_hud_area(app) {
+        apply_item_hud_geometry(app, &area, true, mode);
+    } else if let Some(window) = item_hud_window(app) {
+        show_hud_no_activate(&window);
+    }
+    let _ = app.emit("item-hud-show", ());
+    let app_clone = app.clone();
+    let state_clone = state.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(3800)).await;
+        if state_clone.item_hud_preview_seq.load(Ordering::SeqCst) == seq {
+            // 定时结束走 hide_item_hud：幂等取消预览并递增 seq，旧定时器不会再次误伤后续内容。
+            hide_item_hud(&app_clone);
+        }
+    });
+    Ok(())
 }
 
 pub async fn ensure_ocr_engines(
@@ -547,14 +1178,25 @@ pub async fn check_and_sync_bundle(
     force: bool,
 ) -> Result<SyncCheckResult, String> {
     let source = SyncSource::default();
-    let current_meta = state.current_bundle().map(|b| (b.meta.patch.clone(), b.meta.seq));
+    let current_meta = state.current_bundle().map(|b| {
+        (
+            b.meta.patch.clone(),
+            b.meta.seq,
+            b.hero_top_items.is_empty(),
+            b.meta.item_ranking_version < ITEM_RANKING_VERSION,
+        )
+    });
 
     if !force {
-        if let Some((cur_patch, cur_seq)) = &current_meta {
+        if let Some((cur_patch, cur_seq, missing_top_items, outdated_ranking)) = &current_meta {
             let remote = fetch_latest_meta(&source)
                 .await
                 .map_err(|error| format!("检查版本失败：{error}"))?;
-            if remote.patch == *cur_patch && remote.seq == *cur_seq {
+            if remote.patch == *cur_patch
+                && remote.seq == *cur_seq
+                && !*missing_top_items
+                && !*outdated_ranking
+            {
                 let snapshot_note = state
                     .current_bundle()
                     .and_then(|bundle| bundle.meta.snapshot_at.clone())
@@ -586,6 +1228,267 @@ pub async fn check_and_sync_bundle(
         patch: patch.clone(),
         seq,
         message: format!("已更新到 {patch}（{hero_count} 英雄 / {augment_count} 海克斯）"),
+        status: status_view(state),
+    })
+}
+
+pub struct TencentSyncOutcome {
+    pub updated: bool,
+    pub message: String,
+}
+
+fn update_tencent_error(app: &AppHandle, state: &AppState, message: Option<String>) {
+    *state.tencent_error.lock().unwrap() = message;
+    emit_status_updated(app, state);
+}
+
+fn tencent_cache_within_fresh_window(age: Option<Duration>) -> bool {
+    age.is_some_and(|age| age.as_secs() < TENCENT_CACHE_FRESH_SECS)
+}
+
+fn newer_tencent_data_date(current: &str, candidate: &str) -> String {
+    let current = current.trim();
+    let candidate = candidate.trim();
+    if candidate.is_empty() || (!current.is_empty() && current >= candidate) {
+        current.to_string()
+    } else {
+        candidate.to_string()
+    }
+}
+
+fn merge_single_tencent_hero(
+    mut cache: TencentItemCache,
+    hero_id: &str,
+    hero: TencentHeroItems,
+    data_date: &str,
+    fetched_at: &str,
+) -> TencentItemCache {
+    cache.schema_version = TENCENT_CACHE_SCHEMA_VERSION;
+    cache.data_date = newer_tencent_data_date(&cache.data_date, data_date);
+    cache.fetched_at = fetched_at.to_string();
+    cache.heroes.insert(hero_id.to_string(), hero);
+    cache
+}
+
+/// 全量同步腾讯国服装备数据：并发抓取全部英雄，失败英雄保留旧缓存。
+/// 仅致命失败写入 tencent_error；部分英雄失败只告警并在返回消息中说明。
+pub async fn check_and_sync_tencent(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+) -> Result<TencentSyncOutcome, String> {
+    if state
+        .tencent_syncing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(TencentSyncOutcome {
+            updated: false,
+            message: "腾讯数据正在同步中".to_string(),
+        });
+    }
+    let result = check_and_sync_tencent_inner(app, state, force).await;
+    state.tencent_syncing.store(false, Ordering::SeqCst);
+    result
+}
+
+async fn check_and_sync_tencent_inner(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+) -> Result<TencentSyncOutcome, String> {
+    let Some(bundle) = state.current_bundle() else {
+        let message = "aramhex 大数据尚未就绪，暂不能同步腾讯装备数据".to_string();
+        update_tencent_error(app, state, Some(message.clone()));
+        return Err(message);
+    };
+    let hero_ids: Vec<String> = bundle.heroes.keys().cloned().collect();
+    let existing = state.current_tencent_cache();
+    if !force {
+        if let Some(cache) = existing.as_ref().filter(|cache| {
+            !cache.heroes.is_empty()
+                && hero_ids.iter().all(|hero_id| cache.heroes.contains_key(hero_id))
+        }) {
+            let modified_age = std::fs::metadata(&state.tencent_cache_path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok());
+            if tencent_cache_within_fresh_window(modified_age) {
+                let data_date = cache.data_date.clone();
+                let hero_count = cache.heroes.len();
+                update_tencent_error(app, state, None);
+                tracing::info!(
+                    "腾讯国服缓存仍在 {TENCENT_CACHE_FRESH_SECS}s 有效期内（{data_date}，{hero_count} 英雄），跳过自动刷新"
+                );
+                return Ok(TencentSyncOutcome {
+                    updated: false,
+                    message: format!("腾讯国服 {data_date}：{hero_count} 英雄缓存仍在有效期内"),
+                });
+            }
+        }
+    }
+    let (cache, failed) = match fetch_tencent_cache(&hero_ids, existing.as_deref()).await {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("更新腾讯装备数据失败（保留现有缓存）：{error}");
+            update_tencent_error(app, state, Some(message.clone()));
+            return Err(message);
+        }
+    };
+    if !hero_ids.is_empty() && failed.len() >= hero_ids.len() {
+        // 全部英雄失败时即使本地有旧缓存也不能当作“已更新”，否则会静默沿用旧数据并推迟到 6 小时后才重试。
+        let message = format!(
+            "更新腾讯装备数据失败（保留现有缓存）：{} 个英雄全部抓取失败",
+            hero_ids.len()
+        );
+        update_tencent_error(app, state, Some(message.clone()));
+        return Err(message);
+    }
+    if !failed.is_empty() {
+        tracing::warn!("腾讯装备全量同步部分失败：{} 个英雄", failed.len());
+    }
+    let data_date = cache.data_date.clone();
+    let hero_count = cache.heroes.len();
+    let save_result = {
+        let _guard = state.tencent_cache_write_lock.lock().unwrap();
+        let saved = save_tencent_cache_atomic(&state.tencent_cache_path, &cache);
+        if saved.is_ok() {
+            state.install_tencent_cache(cache);
+        }
+        saved
+    };
+    if let Err(error) = save_result {
+        let message = format!("保存腾讯装备缓存失败：{error}");
+        update_tencent_error(app, state, Some(message.clone()));
+        return Err(message);
+    }
+    update_tencent_error(app, state, None);
+    let mut message = format!("腾讯国服 {data_date}：{hero_count} 英雄已更新");
+    if !failed.is_empty() {
+        message.push_str(&format!("（部分英雄同步失败：{} 个）", failed.len()));
+    }
+    Ok(TencentSyncOutcome {
+        updated: true,
+        message,
+    })
+}
+
+/// 单英雄按需补抓腾讯装备数据，供 watcher 发现缓存缺当前英雄时触发。
+pub async fn fetch_single_tencent_hero(
+    app: &AppHandle,
+    state: &AppState,
+    hero_id: &str,
+) -> Result<(), String> {
+    let hero_id = hero_id.trim();
+    {
+        let mut inflight = state.tencent_hero_inflight.lock().unwrap();
+        if !inflight.insert(hero_id.to_string()) {
+            return Ok(());
+        }
+    }
+    let result = fetch_single_tencent_hero_inner(app, state, hero_id).await;
+    state
+        .tencent_hero_inflight
+        .lock()
+        .unwrap()
+        .remove(hero_id);
+    result
+}
+
+async fn fetch_single_tencent_hero_inner(
+    app: &AppHandle,
+    state: &AppState,
+    hero_id: &str,
+) -> Result<(), String> {
+    if state.tencent_syncing.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let existing = state.current_tencent_cache();
+    if existing
+        .as_ref()
+        .is_some_and(|cache| cache.heroes.contains_key(hero_id))
+    {
+        return Ok(());
+    }
+    let hero_ids = [hero_id.to_string()];
+    // 不携带旧缓存抓取，成功后持写锁读取最新缓存合并，避免并发单抓互相覆盖。
+    let (cache, failed) = match fetch_tencent_cache(&hero_ids, None).await {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("抓取腾讯英雄 {hero_id} 装备数据失败：{error}");
+            tracing::debug!("{message}");
+            return Err(message);
+        }
+    };
+    if failed.iter().any(|failed_id| failed_id.as_str() == hero_id) {
+        let message = format!("抓取腾讯英雄 {hero_id} 装备数据失败");
+        tracing::debug!("{message}");
+        return Err(message);
+    }
+    let Some(hero) = cache.heroes.get(hero_id).cloned() else {
+        let message = format!("抓取腾讯英雄 {hero_id} 装备数据失败：响应缺少该英雄");
+        tracing::debug!("{message}");
+        return Err(message);
+    };
+    let data_date = cache.data_date.clone();
+    let fetched_at = cache.fetched_at.clone();
+    let save_result = {
+        let _guard = state.tencent_cache_write_lock.lock().unwrap();
+        let latest = state.current_tencent_cache();
+        let merged = merge_single_tencent_hero(
+            latest.map(|cache| (*cache).clone()).unwrap_or_default(),
+            hero_id,
+            hero,
+            &data_date,
+            &fetched_at,
+        );
+        let saved = save_tencent_cache_atomic(&state.tencent_cache_path, &merged);
+        if saved.is_ok() {
+            state.install_tencent_cache(merged);
+        }
+        saved
+    };
+    if let Err(error) = save_result {
+        let message = format!("保存腾讯装备缓存失败：{error}");
+        tracing::debug!("{message}");
+        return Err(message);
+    }
+    update_tencent_error(app, state, None);
+    Ok(())
+}
+
+/// 合并刷新双源数据：aramhex 失败直接返回错误；腾讯失败仅在消息与状态中体现。
+pub async fn check_and_sync_all(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+) -> Result<SyncCheckResult, String> {
+    // aramhex 始终走轻量 latest.json 检查；force 仅用于手动强制刷新腾讯全量缓存。
+    let aramhex = check_and_sync_bundle(app, state, false).await?;
+    let fallback_patch = aramhex.patch.clone();
+    let fallback_seq = aramhex.seq;
+    let mut updated = aramhex.updated;
+    let mut message = aramhex.message;
+    if state.current_bundle().is_some() {
+        match check_and_sync_tencent(app, state, force).await {
+            Ok(outcome) => {
+                updated |= outcome.updated;
+                message = format!("{message} · {}", outcome.message);
+            }
+            Err(error) => {
+                message = format!("{message} · {error}");
+            }
+        }
+    }
+    let (patch, seq) = state
+        .current_bundle()
+        .map(|bundle| (bundle.meta.patch.clone(), bundle.meta.seq))
+        .unwrap_or((fallback_patch, fallback_seq));
+    Ok(SyncCheckResult {
+        updated,
+        patch,
+        seq,
+        message,
         status: status_view(state),
     })
 }
@@ -690,16 +1593,6 @@ fn prepare_frame_from_matched(
 
     let hero_info = bundle.heroes.get(&resolved_hero.id);
     let win_rate = hero_info.map(|hero| hero.win_rate).unwrap_or(0.0);
-    let raw_core_builds = hero_info
-        .map(|hero| {
-            hero.core_builds
-                .iter()
-                .take(3)
-                .map(|build| build.items.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
 
     let mut key_parts: Vec<String> = ocr_slots
         .iter()
@@ -717,7 +1610,6 @@ fn prepare_frame_from_matched(
         name: resolved_hero.name.clone(),
         title: resolved_hero.title.clone(),
         win_rate,
-        core_builds,
     };
     let enemies = context
         .enemies
@@ -789,7 +1681,6 @@ pub fn publish_cards_to_hud(
     let local_summary = build_local_summary(
         &prepared.hero.name,
         prepared.hero.win_rate,
-        &prepared.hero.core_builds,
         &prepared.ranked,
     );
 
@@ -894,136 +1785,6 @@ fn build_ai_cache_key(
     )
 }
 
-/// 手动热键触发识卡（零防抖立即分析，兜底自动检测）。
-pub fn trigger_manual_analysis(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>().inner().clone();
-    let bundle = state
-        .current_bundle()
-        .ok_or_else(|| "大数据正在同步，请稍等几秒再试。".to_string())?;
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let started = Instant::now();
-        let Ok(context) = fetch_live_context().await else {
-            emit_notice(&app_handle, "当前未检测到进行中的海克斯大乱斗对局");
-            return;
-        };
-        let layout_dir = state.layout_dir.clone();
-        let captured = tokio::task::spawn_blocking(move || {
-            crate::watcher::capture_probe(&layout_dir, true)
-        })
-        .await;
-        let probe = match captured {
-            Ok(Ok(Some(probe))) => probe,
-            Ok(Ok(None)) => {
-                emit_notice(&app_handle, "未能截取英雄联盟画面（请确认游戏为无边框或窗口化）");
-                return;
-            }
-            Ok(Err(error)) => {
-                tracing::debug!("手动识卡截屏失败: {error}");
-                emit_notice(&app_handle, format!("未能截取英雄联盟画面：{error}"));
-                return;
-            }
-            Err(error) => {
-                tracing::debug!("手动识卡截屏任务异常: {error}");
-                emit_notice(&app_handle, "手动识卡截屏任务异常，请重试");
-                return;
-            }
-        };
-        let (rec, det) = match ensure_ocr_engines(&state).await {
-            Ok(engines) => engines,
-            Err(error) => {
-                emit_notice(&app_handle, format!("本地识图引擎未就绪：{error}"));
-                return;
-            }
-        };
-        let layout_dir_task = state.layout_dir.clone();
-        let bundle_task = bundle.clone();
-        let ctx_task = context.clone();
-        let client_area = probe.client_area;
-        let band = probe.band;
-        let image = probe.image;
-        let prepared = tokio::task::spawn_blocking(move || {
-            crate::win32_ext::lower_current_thread_priority();
-            let recognized = match band {
-                Some(band) => recognize_offer_band(
-                    rec.as_ref(),
-                    &image,
-                    band.origin_x,
-                    band.origin_y,
-                    client_area.width,
-                    client_area.height,
-                    &band.layout,
-                    &bundle_task,
-                    None,
-                )
-                .map_err(|error| format!("标题带识卡失败: {error}"))?,
-                None => {
-                    let auto = recognize_auto(
-                        rec.as_ref(),
-                        det.as_deref(),
-                        &image,
-                        &layout_dir_task,
-                        &bundle_task,
-                    )
-                    .map_err(|error| format!("整帧识卡失败: {error}"))?;
-                    recognized_from_auto(&auto)
-                }
-            };
-            prepare_frame_from_recognized(&bundle_task, &recognized, &ctx_task, None)
-        })
-        .await;
-        match prepared {
-            Ok(Ok(prepared)) if !prepared.ranked.is_empty() => {
-                let match_key = format!(
-                    "{}|{}",
-                    context.hero.as_deref().unwrap_or(""),
-                    context.enemies.join(",")
-                );
-                let picked = {
-                    let mut tracker = state.picked.lock().unwrap();
-                    let reset = tracker.observe_match(
-                        &match_key,
-                        context.game_time_secs,
-                        &context.picked_augments,
-                    );
-                    if reset {
-                        state.ai_cache.lock().unwrap().clear();
-                    }
-                    tracker.list()
-                };
-                tracing::debug!(
-                    "手动识卡成功: ranked={} elapsed={}ms",
-                    prepared.ranked.len(),
-                    started.elapsed().as_millis()
-                );
-                publish_cards_to_hud(
-                    &app_handle,
-                    &state,
-                    bundle,
-                    prepared,
-                    &client_area,
-                    picked,
-                    started.elapsed().as_millis() as u64,
-                    0,
-                );
-            }
-            Ok(Ok(_)) => {
-                tracing::debug!("手动识卡未匹配: elapsed={}ms", started.elapsed().as_millis());
-                emit_notice(&app_handle, "画面中未发现海克斯选卡卡片");
-            }
-            Ok(Err(error)) => {
-                tracing::warn!("手动识卡失败: {error}");
-                emit_notice(&app_handle, format!("识卡失败：{error}"));
-            }
-            Err(error) => {
-                tracing::warn!("手动识卡任务异常: {error}");
-                emit_notice(&app_handle, "手动识卡任务异常，请重试");
-            }
-        }
-    });
-    Ok(())
-}
-
 /// 在桌面顶部弹出 3.5 秒静态示例全息顶条，用于预览当前源计划三色主题效果。
 pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>().inner().clone();
@@ -1086,12 +1847,7 @@ pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
             tags: vec![],
         },
     ];
-    let core_builds = vec![vec![
-        "卢登的回声".to_string(),
-        "灭世者的死亡之帽".to_string(),
-        "影焰".to_string(),
-    ]];
-    let local_summary = build_local_summary("拉克丝", 0.490, &core_builds, &candidates);
+    let local_summary = build_local_summary("拉克丝", 0.490, &candidates);
     let hud_scale = position_hud_center_top(app);
     let fast_payload = FastLayerPayload {
         analysis_id,
@@ -1103,7 +1859,6 @@ pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
             name: "拉克丝".to_string(),
             title: "光辉女郎".to_string(),
             win_rate: 0.490,
-            core_builds,
         },
         ocr_slots: candidates
             .iter()
@@ -1144,7 +1899,6 @@ pub fn trigger_hud_preview(app: &AppHandle) -> Result<(), String> {
                 should_reroll: false,
                 synergy: "高技能急速滚雪球，中后期团战无缝放技能".to_string(),
                 counter_note: "对面三坦克前排厚，高频 E 消耗拉扯最稳".to_string(),
-                build_shift: "常规卢登 › 大帽 › 影焰，不必强堆暴击".to_string(),
                 confidence: "高".to_string(),
             }),
         },
@@ -1336,7 +2090,7 @@ async fn run_smart_layer(
         Err(_) => SmartLayerPayload {
             analysis_id,
             status: "fallback".to_string(),
-            message: format!("AI 响应超时（{timeout_ms}ms），已显示本地大数据推荐"),
+            message: format!("AI 响应超时（{timeout_ms}ms），已显示本地胜率推荐"),
             profile: Some(profile_name),
             protocol: Some(protocol.as_str().to_string()),
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -1359,7 +2113,10 @@ mod tests {
     use std::path::PathBuf;
 
     use hexhelper_capture::{load_image, OnnxOcrEngine};
-    use hexhelper_core::{load_bundle, AugmentInfo, BundleMeta, HeroInfo};
+    use hexhelper_core::{
+        load_bundle, AugmentInfo, BundleMeta, CoreBuild, HeroInfo, HeroItemStat, TencentCoreRoute,
+        TencentHeroItems, TencentItemStat, TENCENT_CACHE_SCHEMA_VERSION,
+    };
     use hexhelper_lol_api::FixtureGameStateSource;
 
     use super::*;
@@ -1376,20 +2133,637 @@ mod tests {
             window_width: w,
             window_height: h,
         };
-        // 1080p 标准屏（Y=70..184，距游戏三卡顶边 195px 稳留 11px 净空）
+        // 1080p 标准屏（窗口 Y=36..184，面板贴底：单行底栏时面板 70..184，多行向上扩展）
         let (w, h, x, y, s) = compute_hud_geometry(&make(1920, 1080), 1.0);
-        assert_eq!((w, h, x, y), (1080, 114, 420, 70));
+        assert_eq!((w, h, x, y), (1080, 148, 420, 36));
         assert!((s - 1.0).abs() < 1e-6);
         // 2K 标准屏
         let (w, h, x, y, _) = compute_hud_geometry(&make(2560, 1440), 1.25);
-        assert_eq!((w, h, x, y), (1440, 152, 560, 93));
+        assert_eq!((w, h, x, y), (1440, 197, 560, 48));
         // 2K 21:9 带鱼屏
         let (w, h, x, y, _) = compute_hud_geometry(&make(3440, 1440), 1.0);
-        assert_eq!((w, h, x, y), (1440, 152, 1000, 93));
+        assert_eq!((w, h, x, y), (1440, 197, 1000, 48));
         // 4K 标准屏
         let (w, h, x, y, s) = compute_hud_geometry(&make(3840, 2160), 1.5);
-        assert_eq!((w, h, x, y), (2160, 228, 840, 140));
+        assert_eq!((w, h, x, y), (2160, 296, 840, 72));
         assert!((s - (2160.0 / 1.5 / 1080.0)).abs() < 1e-6);
+    }
+
+    fn item_hud_area(width: u32, height: u32) -> ClientArea {
+        ClientArea {
+            screen_x: 0,
+            screen_y: 0,
+            width,
+            height,
+            window_x: 0,
+            window_y: 0,
+            window_width: width,
+            window_height: height,
+        }
+    }
+
+    #[test]
+    fn computes_item_hud_geometry_for_both_modes_across_resolutions_and_narrow_screens() {
+        let full = |w, h, dpi| compute_item_hud_geometry(&item_hud_area(w, h), dpi, ItemHudMode::Full);
+        let compact =
+            |w, h, dpi| compute_item_hud_geometry(&item_hud_area(w, h), dpi, ItemHudMode::Compact);
+
+        let (w, h, x, y, s) = full(1920, 1080, 1.0);
+        assert_eq!((w, h, x, y), (400, 560, 1520, 194));
+        assert!((s - 1.0).abs() < 1e-6);
+
+        let (w, h, x, y, s) = full(2560, 1440, 1.25);
+        assert_eq!((w, h, x, y), (533, 747, 2027, 259));
+        assert!((s - (533.0 / 1.25 / 400.0)).abs() < 1e-6);
+
+        let (w, h, x, y, _) = full(3440, 1440, 1.0);
+        assert_eq!((w, h, x, y), (533, 747, 2907, 259));
+
+        let (w, h, x, y, s) = full(3840, 2160, 1.5);
+        assert_eq!((w, h, x, y), (800, 1120, 3040, 389));
+        assert!((s - (800.0 / 1.5 / 400.0)).abs() < 1e-6);
+
+        let (w, h, x, y, _) = full(300, 1080, 1.0);
+        assert_eq!((w, h), (284, 398));
+        assert_eq!((x, y), (16, 194));
+        assert!(x + w as i32 <= 300);
+
+        let (w, h, x, y, s) = compact(1920, 1080, 1.0);
+        assert_eq!((w, h, x, y), (380, 440, 1540, 194));
+        assert!((s - 1.0).abs() < 1e-6);
+
+        let (w, h, x, y, s) = compact(2560, 1440, 1.25);
+        assert_eq!((w, h, x, y), (507, 587, 2053, 259));
+        assert!((s - (507.0 / 1.25 / 380.0)).abs() < 1e-6);
+
+        let (w, h, x, y, _) = compact(3440, 1440, 1.0);
+        assert_eq!((w, h, x, y), (507, 587, 2933, 259));
+
+        let (w, h, x, y, _) = compact(3840, 2160, 1.5);
+        assert_eq!((w, h, x, y), (760, 880, 3080, 389));
+
+        let (w, h, x, y, _) = compact(300, 1080, 1.0);
+        assert_eq!((w, h), (284, 329));
+        assert_eq!((x, y), (16, 194));
+        assert!(x + w as i32 <= 300);
+    }
+
+    fn item_hud_test_bundle(with_top_items: bool) -> KnowledgeBundle {
+        let mut items = BTreeMap::new();
+        items.insert("6655".to_string(), "卢登的回声".to_string());
+        items.insert("3089".to_string(), "灭世者的死亡之帽".to_string());
+        items.insert("3116".to_string(), "虚空之杖".to_string());
+        for index in 0..12 {
+            items.insert(format!("item-{index}"), format!("测试装备{index}"));
+        }
+
+        let mut heroes = BTreeMap::new();
+        heroes.insert(
+            "1".to_string(),
+            HeroInfo {
+                id: "1".to_string(),
+                name: "安妮".to_string(),
+                title: "黑暗之女".to_string(),
+                games: 1000,
+                wins: 500,
+                win_rate: 0.5,
+                pick_rate: 0.0,
+                rank: 1,
+                low_sample: false,
+                core_builds: vec![
+                    CoreBuild {
+                        items: vec![
+                            "6655".to_string(),
+                            "3089".to_string(),
+                            "3116".to_string(),
+                        ],
+                        ordered: true,
+                        games: 5000,
+                        wins: 2730,
+                        win: 0.546,
+                        pick: 0.1,
+                    },
+                    CoreBuild {
+                        items: vec![],
+                        ordered: true,
+                        games: 100,
+                        wins: 50,
+                        win: 0.5,
+                        pick: 0.1,
+                    },
+                    CoreBuild {
+                        items: vec!["6655".to_string(), "3089".to_string()],
+                        ordered: true,
+                        games: 30,
+                        wins: 15,
+                        win: 0.5,
+                        pick: 0.1,
+                    },
+                    CoreBuild {
+                        items: vec!["3116".to_string()],
+                        ordered: true,
+                        games: 500,
+                        wins: 300,
+                        win: 0.6,
+                        pick: 0.1,
+                    },
+                    CoreBuild {
+                        items: vec!["3089".to_string()],
+                        ordered: true,
+                        games: 500,
+                        wins: 300,
+                        win: 0.6,
+                        pick: 0.1,
+                    },
+                ],
+            },
+        );
+
+        let mut hero_top_items = BTreeMap::new();
+        if with_top_items {
+            let stats = (0..12)
+                .map(|index| HeroItemStat {
+                    item_id: format!("item-{index}"),
+                    games: 200 - index as u64 * 10,
+                    wins: 100 - index as u64 * 5,
+                    win_rate: 0.5,
+                    low_sample: index >= 8,
+                })
+                .collect();
+            hero_top_items.insert("1".to_string(), stats);
+        }
+
+        KnowledgeBundle {
+            meta: BundleMeta {
+                patch: "test".to_string(),
+                seq: 1,
+                snapshot_at: Some("2026-12-18T01:00:00+08:00".to_string()),
+                source_path: "test".to_string(),
+                hero_count: heroes.len(),
+                augment_count: 0,
+                described_augment_count: 0,
+                item_ranking_version: ITEM_RANKING_VERSION,
+            },
+            heroes,
+            items,
+            item_icons: BTreeMap::new(),
+            hero_top_items,
+            augments: BTreeMap::new(),
+            hero_augments: BTreeMap::new(),
+            top_hero_augments: BTreeMap::new(),
+        }
+    }
+
+    fn tencent_test_cache() -> TencentItemCache {
+        let route = |items: &[&str], win_rate: f64, show_rate: f64, low_share: bool| {
+            TencentCoreRoute {
+                items: items.iter().map(|id| (*id).to_string()).collect(),
+                win_rate,
+                show_rate,
+                low_share,
+            }
+        };
+        let stat = |item_id: &str, win_rate: f64, show_rate: f64, low_share: bool| {
+            TencentItemStat {
+                item_id: item_id.to_string(),
+                win_rate,
+                show_rate,
+                low_share,
+            }
+        };
+        let mut heroes = BTreeMap::new();
+        heroes.insert(
+            "1".to_string(),
+            TencentHeroItems {
+                hero_id: "1".to_string(),
+                data_date: "2026-12-19".to_string(),
+                cores: vec![
+                    route(&["6655", "3097", "7777"], 0.61, 0.09, false),
+                    route(&["3089"], 0.60, 0.05, false),
+                    route(&["3116"], 0.58, 0.02, false),
+                    route(&["item-0"], 0.57, 0.0199, true),
+                    route(&["item-1"], 0.56, 0.01, true),
+                    route(&["item-2"], 0.55, 0.02, false),
+                ],
+                top_items: vec![
+                    stat("3089", 0.60, 0.08, false),
+                    stat("3097", 0.59, 0.07, false),
+                    stat("2530", 0.58, 0.02, false),
+                    stat("7777", 0.57, 0.0199, true),
+                    stat("6655", 0.56, 0.06, false),
+                    stat("item-0", 0.55, 0.05, false),
+                    stat("item-1", 0.54, 0.04, false),
+                    stat("item-2", 0.53, 0.03, false),
+                    stat("item-3", 0.52, 0.02, false),
+                    stat("item-4", 0.51, 0.01, true),
+                    stat("item-5", 0.50, 0.01, true),
+                    stat("item-6", 0.49, 0.01, true),
+                ],
+            },
+        );
+        TencentItemCache {
+            schema_version: TENCENT_CACHE_SCHEMA_VERSION,
+            data_date: "2026-12-19".to_string(),
+            fetched_at: "2026-12-20T00:00:00Z".to_string(),
+            heroes,
+        }
+    }
+
+    #[test]
+    fn builds_aramhex_item_hud_payload_with_cores_top10_and_syncing_fallback() {
+        let bundle = item_hud_test_bundle(true);
+        let payload = build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            "安妮",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Full,
+        )
+        .expect("payload");
+        assert_eq!(payload.hero_name, "黑暗之女 · 安妮");
+        assert_eq!(payload.source, ItemDataSource::Aramhex);
+        assert_eq!(payload.source_label, "aramhex-data");
+        assert_eq!(payload.band_label, "前5%");
+        assert_eq!(payload.data_date, "2026-12-18");
+        assert_eq!(payload.mode, ItemHudMode::Full);
+        assert_eq!(payload.tag, "核心推荐");
+        assert!(!payload.syncing);
+
+        // 跳过空核心路线，最多保留 3 条，rank 连续。
+        assert_eq!(payload.cores.len(), 3);
+        assert_eq!(payload.cores[0].rank, 1);
+        assert_eq!(
+            payload.cores[0].items,
+            vec!["卢登的回声", "灭世者的死亡之帽", "虚空之杖"]
+        );
+        assert_eq!(payload.cores[0].games, Some(5000));
+        assert_eq!(payload.cores[0].pick_rate, Some(0.1));
+        assert!((payload.cores[0].win_rate - 0.546).abs() < 1e-9);
+        assert!(!payload.cores[0].low_sample);
+        assert!(!payload.cores[0].low_share);
+        assert_eq!(payload.cores[1].rank, 2);
+        assert_eq!(
+            payload.cores[1].items,
+            vec!["卢登的回声", "灭世者的死亡之帽"]
+        );
+        assert!(payload.cores[1].low_sample);
+        assert_eq!(payload.cores[2].rank, 3);
+        assert_eq!(payload.cores[2].items, vec!["虚空之杖"]);
+        assert_eq!(payload.cores[2].games, Some(500));
+        assert!(payload.cores[2].low_sample);
+
+        assert_eq!(payload.top10.len(), 10);
+        assert_eq!(payload.top10[0].rank, 1);
+        assert_eq!(payload.top10[0].name, "测试装备0");
+        assert_eq!(payload.top10[0].games, Some(200));
+        assert_eq!(payload.top10[0].pick_rate, None);
+        assert!(!payload.top10[0].low_sample);
+        assert!(!payload.top10[0].low_share);
+        assert_eq!(payload.top10[9].rank, 10);
+        assert!(payload.top10[9].low_sample);
+
+        let compact = build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            "安妮",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Compact,
+        )
+        .expect("compact payload");
+        assert_eq!(compact.mode, ItemHudMode::Compact);
+
+        assert!(build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            "",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Full
+        )
+        .is_none());
+        assert!(build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            " ",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Full
+        )
+        .is_none());
+        assert!(build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            "不存在的英雄",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Full
+        )
+        .is_none());
+
+        let syncing_bundle = item_hud_test_bundle(false);
+        let syncing = build_item_hud_payload_for_source(
+            &syncing_bundle,
+            None,
+            "安妮",
+            ItemDataSource::Aramhex,
+            ItemHudMode::Compact,
+        )
+        .expect("syncing payload");
+        assert!(syncing.syncing);
+        assert_eq!(syncing.tag, "同步中");
+        assert_eq!(syncing.source, ItemDataSource::Aramhex);
+        assert_eq!(syncing.source_label, "aramhex-data");
+        assert_eq!(syncing.band_label, "前5%");
+        assert_eq!(syncing.data_date, "2026-12-18");
+        assert_eq!(syncing.mode, ItemHudMode::Compact);
+        assert!(syncing.cores.is_empty());
+        assert!(syncing.top10.is_empty());
+
+        assert_eq!(snapshot_date(Some("2026-12-18T01:00:00+08:00")), "2026-12-18");
+        assert_eq!(snapshot_date(Some("2026-12-18")), "2026-12-18");
+        assert_eq!(snapshot_date(Some("bad")), "");
+        assert_eq!(snapshot_date(None), "");
+    }
+
+    #[test]
+    fn builds_tencent_item_hud_payload_with_cores_top10_low_share_and_fallbacks() {
+        let bundle = item_hud_test_bundle(true);
+        let cache = tencent_test_cache();
+        let payload = build_item_hud_payload_for_source(
+            &bundle,
+            Some(&cache),
+            "安妮",
+            ItemDataSource::Tencent,
+            ItemHudMode::Compact,
+        )
+        .expect("tencent payload");
+        assert_eq!(payload.hero_name, "黑暗之女 · 安妮");
+        assert_eq!(payload.source, ItemDataSource::Tencent);
+        assert_eq!(payload.source_label, "腾讯国服");
+        assert_eq!(payload.band_label, "全分段");
+        assert_eq!(payload.data_date, "2026-12-19");
+        assert_eq!(payload.mode, ItemHudMode::Compact);
+        assert_eq!(payload.tag, "核心推荐");
+        assert!(!payload.syncing);
+
+        // 最多 5 套核心，名称优先取 bundle，其次静态兜底，未知回退 #id。
+        assert_eq!(payload.cores.len(), 5);
+        assert_eq!(payload.cores[0].rank, 1);
+        assert_eq!(
+            payload.cores[0].items,
+            vec!["卢登的回声", "岚切", "#7777"]
+        );
+        assert_eq!(payload.cores[0].games, None);
+        assert_eq!(payload.cores[0].pick_rate, Some(0.09));
+        assert!((payload.cores[0].win_rate - 0.61).abs() < 1e-9);
+        assert!(!payload.cores[0].low_sample);
+        assert!(!payload.cores[0].low_share);
+        assert_eq!(payload.cores[3].rank, 4);
+        assert!(payload.cores[3].low_share);
+        assert_eq!(payload.cores[4].rank, 5);
+        assert!(payload.cores[4].low_share);
+
+        // 最多 10 件单件，腾讯源 games 为空、pick_rate 取 show_rate。
+        assert_eq!(payload.top10.len(), 10);
+        assert_eq!(payload.top10[1].rank, 2);
+        assert_eq!(payload.top10[1].name, "岚切");
+        assert_eq!(payload.top10[1].games, None);
+        assert_eq!(payload.top10[1].pick_rate, Some(0.07));
+        assert_eq!(payload.top10[2].name, "歌之权冠");
+        assert_eq!(payload.top10[3].name, "#7777");
+        assert!(payload.top10[3].low_share);
+        assert!(!payload.top10[3].low_sample);
+        assert_eq!(payload.top10[4].name, "卢登的回声");
+        assert!(payload.top10.iter().all(|item| item.games.is_none()));
+        assert!(payload
+            .top10
+            .iter()
+            .all(|item| item.pick_rate.is_some() && !item.low_sample));
+
+        // 英雄自身日期为空时回退缓存全局日期。
+        let mut fallback_date_cache = cache.clone();
+        fallback_date_cache.data_date = "2026-12-20".to_string();
+        fallback_date_cache
+            .heroes
+            .get_mut("1")
+            .expect("hero cache")
+            .data_date
+            .clear();
+        let fallback_date = build_item_hud_payload_for_source(
+            &bundle,
+            Some(&fallback_date_cache),
+            "安妮",
+            ItemDataSource::Tencent,
+            ItemHudMode::Full,
+        )
+        .expect("fallback date payload");
+        assert_eq!(fallback_date.data_date, "2026-12-20");
+        assert_eq!(fallback_date.mode, ItemHudMode::Full);
+
+        // 缓存缺失该英雄：返回 syncing payload，日期取全局缓存日期。
+        let mut cache_without_hero = cache.clone();
+        cache_without_hero.heroes.clear();
+        cache_without_hero.data_date = "2026-12-21".to_string();
+        let syncing = build_item_hud_payload_for_source(
+            &bundle,
+            Some(&cache_without_hero),
+            "安妮",
+            ItemDataSource::Tencent,
+            ItemHudMode::Full,
+        )
+        .expect("syncing cache payload");
+        assert!(syncing.syncing);
+        assert_eq!(syncing.tag, "同步中");
+        assert_eq!(syncing.source, ItemDataSource::Tencent);
+        assert_eq!(syncing.source_label, "腾讯国服");
+        assert_eq!(syncing.band_label, "全分段");
+        assert_eq!(syncing.data_date, "2026-12-21");
+        assert_eq!(syncing.mode, ItemHudMode::Full);
+        assert!(syncing.cores.is_empty());
+        assert!(syncing.top10.is_empty());
+
+        // 完全无缓存：同样返回 syncing payload，日期为空串。
+        let no_cache = build_item_hud_payload_for_source(
+            &bundle,
+            None,
+            "安妮",
+            ItemDataSource::Tencent,
+            ItemHudMode::Compact,
+        )
+        .expect("syncing no-cache payload");
+        assert!(no_cache.syncing);
+        assert_eq!(no_cache.tag, "同步中");
+        assert_eq!(no_cache.data_date, "");
+        assert_eq!(no_cache.mode, ItemHudMode::Compact);
+        assert!(no_cache.cores.is_empty());
+        assert!(no_cache.top10.is_empty());
+    }
+
+    #[test]
+    fn previews_item_hud_payload_for_both_sources_and_modes() {
+        for source in [ItemDataSource::Aramhex, ItemDataSource::Tencent] {
+            for mode in [ItemHudMode::Full, ItemHudMode::Compact] {
+                let payload = preview_item_hud_payload(source, mode);
+                assert_eq!(payload.source, source);
+                assert_eq!(payload.mode, mode);
+                assert_eq!(payload.hero_name, "黑暗之女 · 安妮");
+                assert_eq!(payload.data_date, "预览");
+                assert_eq!(payload.tag, "核心推荐");
+                assert!(!payload.syncing);
+                assert_eq!(payload.top10.len(), 10);
+                assert!(payload
+                    .cores
+                    .iter()
+                    .enumerate()
+                    .all(|(index, core)| core.rank == index + 1));
+                assert!(payload
+                    .top10
+                    .iter()
+                    .enumerate()
+                    .all(|(index, item)| item.rank == index + 1));
+                match source {
+                    ItemDataSource::Aramhex => {
+                        assert_eq!(payload.source_label, "aramhex-data");
+                        assert_eq!(payload.band_label, "前5%");
+                        assert_eq!(payload.cores.len(), 3);
+                        assert!(payload
+                            .cores
+                            .iter()
+                            .all(|core| core.games.is_some() && core.pick_rate.is_none()));
+                        assert!(payload.cores.iter().any(|core| core.low_sample));
+                        assert!(payload.cores.iter().all(|core| !core.low_share));
+                        assert!(payload
+                            .top10
+                            .iter()
+                            .all(|item| item.games.is_some() && item.pick_rate.is_none()));
+                        assert!(payload.top10.iter().any(|item| item.low_sample));
+                        assert!(payload.top10.iter().all(|item| !item.low_share));
+                    }
+                    ItemDataSource::Tencent => {
+                        assert_eq!(payload.source_label, "腾讯国服");
+                        assert_eq!(payload.band_label, "全分段");
+                        assert_eq!(payload.cores.len(), 5);
+                        assert!(payload
+                            .cores
+                            .iter()
+                            .all(|core| core.games.is_none() && core.pick_rate.is_some()));
+                        assert!(payload.cores.iter().any(|core| core.low_share));
+                        assert!(payload.cores.iter().all(|core| !core.low_sample));
+                        assert!(payload
+                            .top10
+                            .iter()
+                            .all(|item| item.games.is_none() && item.pick_rate.is_some()));
+                        assert!(payload.top10.iter().any(|item| item.low_share));
+                        assert!(payload.top10.iter().all(|item| !item.low_sample));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merges_single_tencent_hero_into_latest_cache_with_newer_date() {
+        let existing = tencent_test_cache();
+        let older_hero = TencentHeroItems {
+            hero_id: "2".to_string(),
+            data_date: "2026-12-18".to_string(),
+            cores: vec![TencentCoreRoute {
+                items: vec!["3089".to_string()],
+                win_rate: 0.55,
+                show_rate: 0.05,
+                low_share: false,
+            }],
+            top_items: Vec::new(),
+        };
+        let merged = merge_single_tencent_hero(
+            existing.clone(),
+            "2",
+            older_hero.clone(),
+            "2026-12-18",
+            "2026-12-20T01:00:00Z",
+        );
+        assert_eq!(merged.schema_version, TENCENT_CACHE_SCHEMA_VERSION);
+        assert_eq!(merged.data_date, "2026-12-19");
+        assert_eq!(merged.fetched_at, "2026-12-20T01:00:00Z");
+        assert!(merged.heroes.contains_key("1"));
+        assert_eq!(merged.heroes.get("2"), Some(&older_hero));
+
+        let newer = merge_single_tencent_hero(
+            merged.clone(),
+            "3",
+            TencentHeroItems {
+                hero_id: "3".to_string(),
+                data_date: "2026-12-21".to_string(),
+                ..Default::default()
+            },
+            "2026-12-21",
+            "2026-12-21T02:00:00Z",
+        );
+        assert_eq!(newer.data_date, "2026-12-21");
+
+        let kept = merge_single_tencent_hero(
+            newer,
+            "4",
+            TencentHeroItems {
+                hero_id: "4".to_string(),
+                ..Default::default()
+            },
+            "",
+            "2026-12-21T03:00:00Z",
+        );
+        assert_eq!(kept.data_date, "2026-12-21");
+        assert_eq!(kept.fetched_at, "2026-12-21T03:00:00Z");
+        for hero_id in ["1", "2", "3", "4"] {
+            assert!(kept.heroes.contains_key(hero_id));
+        }
+    }
+
+    #[test]
+    fn tencent_cache_freshness_window_is_one_hour() {
+        assert!(tencent_cache_within_fresh_window(Some(Duration::from_secs(0))));
+        assert!(tencent_cache_within_fresh_window(Some(Duration::from_secs(3599))));
+        assert!(!tencent_cache_within_fresh_window(Some(Duration::from_secs(3600))));
+        assert!(!tencent_cache_within_fresh_window(None));
+    }
+
+    #[test]
+    fn builds_item_comparison_view_for_both_sources_and_empty_states() {
+        let bundle = item_hud_test_bundle(true);
+        let cache = tencent_test_cache();
+
+        let empty = build_item_comparison_view(None, None, Some("安妮"));
+        assert_eq!(
+            empty,
+            ItemComparisonView {
+                hero_name: None,
+                aramhex: None,
+                tencent: None,
+            }
+        );
+        let no_hero = build_item_comparison_view(Some(&bundle), Some(&cache), None);
+        assert_eq!(no_hero.hero_name, None);
+        assert!(no_hero.aramhex.is_none());
+        assert!(no_hero.tencent.is_none());
+        let unknown = build_item_comparison_view(Some(&bundle), Some(&cache), Some("不存在的英雄"));
+        assert_eq!(unknown.hero_name, None);
+        assert!(unknown.aramhex.is_none());
+        assert!(unknown.tencent.is_none());
+
+        let view = build_item_comparison_view(Some(&bundle), Some(&cache), Some("安妮"));
+        assert_eq!(view.hero_name.as_deref(), Some("黑暗之女 · 安妮"));
+        let aramhex = view.aramhex.expect("aramhex payload");
+        assert_eq!(aramhex.source, ItemDataSource::Aramhex);
+        assert_eq!(aramhex.mode, ItemHudMode::Full);
+        assert_eq!(aramhex.cores.len(), 3);
+        let tencent = view.tencent.expect("tencent payload");
+        assert_eq!(tencent.source, ItemDataSource::Tencent);
+        assert_eq!(tencent.mode, ItemHudMode::Full);
+        assert_eq!(tencent.cores.len(), 5);
+        assert!(!tencent.syncing);
+
+        let syncing_view = build_item_comparison_view(Some(&bundle), None, Some("安妮"));
+        assert!(syncing_view.tencent.expect("tencent syncing").syncing);
+        assert_eq!(
+            syncing_view.aramhex.expect("aramhex payload").cores.len(),
+            3
+        );
     }
 
     #[test]
@@ -1416,10 +2790,10 @@ mod tests {
         assert!((hud_base_width_for_cards(&area, &rects[..3]) - HUD_BASE_WIDTH).abs() < 1e-6);
         let (phys_w, phys_h, x, y, css_scale) =
             compute_hud_geometry_with_base_width(&area, 1.0, 1544.0, None);
-        assert_eq!((phys_w, phys_h, x, y), (1544, 114, 188, 70));
+        assert_eq!((phys_w, phys_h, x, y), (1544, 148, 188, 36));
         assert!((css_scale - 1.0).abs() < 1e-6);
         let centered = compute_hud_geometry_above_cards(&area, 1.0, &rects);
-        assert_eq!((centered.0, centered.1, centered.2, centered.3), (1544, 114, 188, 70));
+        assert_eq!((centered.0, centered.1, centered.2, centered.3), (1544, 148, 188, 36));
 
         // 卡片组整体右移 120px：HUD 中心跟随卡片组中心而不是客户区中心。
         let shifted: Vec<PixelRect> = (0..4)
@@ -1431,7 +2805,7 @@ mod tests {
             })
             .collect();
         let off_center = compute_hud_geometry_above_cards(&area, 1.0, &shifted);
-        assert_eq!((off_center.0, off_center.1, off_center.2, off_center.3), (1544, 114, 308, 70));
+        assert_eq!((off_center.0, off_center.1, off_center.2, off_center.3), (1544, 148, 308, 36));
 
         // 卡片组靠近右边界时 HUD 水平位置被 clamp 在客户区内。
         let right_shifted: Vec<PixelRect> = (0..4)
@@ -1443,19 +2817,11 @@ mod tests {
             })
             .collect();
         let clamped = compute_hud_geometry_above_cards(&area, 1.0, &right_shifted);
-        assert_eq!((clamped.0, clamped.1, clamped.2, clamped.3), (1544, 114, 376, 70));
+        assert_eq!((clamped.0, clamped.1, clamped.2, clamped.3), (1544, 148, 376, 36));
     }
 
     #[test]
-    fn manual_hidden_blocks_auto_show_and_toggle_updates_state() {
-        use std::sync::atomic::AtomicBool;
-
-        let flag = AtomicBool::new(false);
-        assert!(apply_hud_toggle_state(&flag, false));
-        assert!(!flag.load(Ordering::SeqCst));
-        assert!(!apply_hud_toggle_state(&flag, true));
-        assert!(flag.load(Ordering::SeqCst));
-
+    fn should_show_hud_only_when_allowed_and_changed_or_hidden() {
         assert!(should_show_hud(false, false, false, true));
         assert!(should_show_hud(true, false, true, true));
         assert!(!should_show_hud(false, false, true, true));
@@ -1523,10 +2889,12 @@ mod tests {
                 hero_count: 1,
                 augment_count: augments.len(),
                 described_augment_count: 0,
+                item_ranking_version: ITEM_RANKING_VERSION,
             },
             heroes,
             items: BTreeMap::new(),
             item_icons: BTreeMap::new(),
+            hero_top_items: BTreeMap::new(),
             augments,
             hero_augments: BTreeMap::new(),
             top_hero_augments: BTreeMap::new(),
@@ -1702,7 +3070,6 @@ mod tests {
             should_reroll: false,
             synergy: "联动".to_string(),
             counter_note: "阵容".to_string(),
-            build_shift: "出装".to_string(),
             confidence: "高".to_string(),
         }
     }
@@ -1730,10 +3097,12 @@ mod tests {
                 hero_count: 0,
                 augment_count: augments.len(),
                 described_augment_count: 0,
+                item_ranking_version: ITEM_RANKING_VERSION,
             },
             heroes: BTreeMap::new(),
             items: BTreeMap::new(),
             item_icons: BTreeMap::new(),
+            hero_top_items: BTreeMap::new(),
             augments,
             hero_augments: BTreeMap::new(),
             top_hero_augments: BTreeMap::new(),
@@ -1760,7 +3129,6 @@ mod tests {
         assert_eq!(exact.pick, "循环往复");
         assert_eq!(exact.synergy, "联动");
         assert_eq!(exact.counter_note, "阵容");
-        assert_eq!(exact.build_shift, "出装");
 
         let mut resolved = advice_response("无限循坏往");
         reconcile_advice_pick(&mut resolved, &ranked, &bundle);
@@ -1811,7 +3179,6 @@ mod tests {
             let summary = build_local_summary(
                 &prepared.hero.name,
                 prepared.hero.win_rate,
-                &prepared.hero.core_builds,
                 &prepared.ranked,
             )
             .expect("local fallback summary");

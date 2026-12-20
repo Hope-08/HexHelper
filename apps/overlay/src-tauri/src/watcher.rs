@@ -5,23 +5,29 @@ use std::time::{Duration, Instant};
 use hexhelper_capture::{
     band_fingerprint, capture_screen_rect, center_frame_signature, client_area_from_hwnd,
     cursor_screen_pos, enable_per_monitor_v2, find_lol_window, fingerprint_diff, is_blank_frame,
-    is_lol_foreground, layout_path, offer_gate, recognize_auto, recognize_offer_band,
-    recognized_from_auto, ClientArea, LayoutConfig, PixelRect, RecognizedSlot, XcapFrameCapturer,
-    FINGERPRINT_REUSE_DIFF,
+    is_lol_foreground, layout_path, offer_gate, probe_shop_open, recognize_auto,
+    recognize_offer_band, recognized_from_auto, ClientArea, LayoutConfig, PixelRect,
+    RecognizedSlot, XcapFrameCapturer, FINGERPRINT_REUSE_DIFF,
 };
+use hexhelper_core::{resolve_hero, ItemDataSource, KnowledgeBundle};
 use hexhelper_lol_api::{GameStateSource, LiveClientApiSource, LiveMatchContext};
 use image::RgbaImage;
 use tauri::{AppHandle, Manager};
 
 use crate::service::{
-    check_and_sync_bundle, emit_status_updated, ensure_ocr_engines, hide_hud, hide_hud_immediate,
-    position_hud_above_cards, prepare_frame_from_recognized, publish_cards_to_hud,
-    update_watcher_status, PreparedCardFrame,
+    build_item_hud_payload, bundle_item_icon_names, check_and_sync_all, clear_item_hud,
+    emit_status_updated, ensure_ocr_engines, fetch_single_tencent_hero, hide_hud, hide_hud_immediate,
+    hide_item_hud, hide_item_hud_immediate, item_hud_icon_names, item_hud_mode_key,
+    item_source_key, position_hud_above_cards, prepare_frame_from_recognized, publish_cards_to_hud,
+    publish_item_hud, update_watcher_status, PreparedCardFrame,
 };
 use crate::state::AppState;
 use crate::win32_ext::lower_current_thread_priority;
 
 const DATA_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
+const DATA_RETRY_INTERVAL_SECS: u64 = 5 * 60;
+/// 腾讯全量同步失败后拉长重试间隔，避免反复抓取全部英雄持续触发接口 WAF。
+const TENCENT_RETRY_INTERVAL_SECS: u64 = 3600;
 const IDLE_POLL_MS: u64 = 1500;
 const HEARTBEAT_POLL_MS: u64 = 300;
 const ACTIVE_POLL_MS: u64 = 220;
@@ -43,6 +49,10 @@ const SIGNATURE_REUSE_MS: u64 = 10_000;
 const CONFIRM_READS: u8 = 2;
 const HIDE_MISSES: u8 = 3;
 const HIDE_GRACE_MS: u64 = 1500;
+const SHOP_CONFIRM_READS: u8 = 2;
+const SHOP_HIDE_MISSES: u8 = 2;
+/// 商店探测的轻量轮询间隔；商店打开后和 OCR 退避期间都按该间隔探测，避免显隐延迟。
+const SHOP_POLL_MS: u64 = 120;
 const CONTEXT_POLL_MS: u64 = 500;
 const CONTEXT_STALE_MS: u64 = 2500;
 const BAND_MARGIN: f64 = 0.06;
@@ -109,6 +119,12 @@ pub(crate) struct ProbeFrame {
     pub(crate) full_frame: bool,
 }
 
+pub(crate) struct CaptureProbe {
+    pub(crate) frame: Option<ProbeFrame>,
+    pub(crate) client_area: ClientArea,
+    pub(crate) shop_open: bool,
+}
+
 struct WatchState {
     displayed: Option<DisplayedSelection>,
     miss_streak: u8,
@@ -127,6 +143,13 @@ struct WatchState {
     memo: Option<BandMemo>,
     pending_combo: Option<(String, u8)>,
     last_good_at: Option<Instant>,
+    shop_open: bool,
+    shop_hits: u8,
+    shop_misses: u8,
+    item_payload_key: Option<String>,
+    tencent_fetch_key: Option<String>,
+    icon_hero: Option<String>,
+    icons_warmed_patch: Option<String>,
 }
 
 impl WatchState {
@@ -149,7 +172,41 @@ impl WatchState {
             memo: None,
             pending_combo: None,
             last_good_at: None,
+            shop_open: false,
+            shop_hits: 0,
+            shop_misses: 0,
+            item_payload_key: None,
+            tencent_fetch_key: None,
+            icon_hero: None,
+            icons_warmed_patch: None,
         }
+    }
+
+    fn reset_shop(&mut self) {
+        self.shop_open = false;
+        self.shop_hits = 0;
+        self.shop_misses = 0;
+        self.item_payload_key = None;
+    }
+
+    /// 连续命中/未命中去抖；返回商店开关状态是否发生变化。
+    fn update_shop_state(&mut self, detected_open: bool) -> bool {
+        if detected_open {
+            self.shop_misses = 0;
+            self.shop_hits = self.shop_hits.saturating_add(1);
+            if !self.shop_open && self.shop_hits >= SHOP_CONFIRM_READS {
+                self.shop_open = true;
+                return true;
+            }
+        } else {
+            self.shop_hits = 0;
+            self.shop_misses = self.shop_misses.saturating_add(1);
+            if self.shop_open && self.shop_misses >= SHOP_HIDE_MISSES {
+                self.shop_open = false;
+                return true;
+            }
+        }
+        false
     }
 
     fn clear_transient(&mut self) {
@@ -173,6 +230,9 @@ impl WatchState {
 
     fn reset_match(&mut self) {
         self.clear_transient();
+        self.reset_shop();
+        self.tencent_fetch_key = None;
+        self.icon_hero = None;
         self.last_level = 0;
         self.was_dead = false;
         self.preferred_slot_count = None;
@@ -189,6 +249,14 @@ enum Attempt {
         prepared: PreparedCardFrame,
         from_cache: bool,
     },
+}
+
+fn item_hud_preview_active(state: &AppState) -> bool {
+    state.item_hud_preview_active.load(Ordering::SeqCst)
+}
+
+fn item_hud_payload_key(base_key: &str, preview_seq: u64) -> String {
+    format!("{base_key}|{preview_seq}")
 }
 
 /// 任意升级或新一次阵亡都开启短时高频监听窗口，覆盖 21 级/K/DA/Pentakill 等额外选卡与连续排队选卡。
@@ -217,12 +285,22 @@ pub fn spawn_background_tasks(app: AppHandle) {
         let _ = ensure_ocr_engines(&state).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         loop {
-            if let Err(error) = check_and_sync_bundle(&app_for_sync, &state, false).await {
+            let mut bundle_failed = false;
+            if let Err(error) = check_and_sync_all(&app_for_sync, &state, false).await {
                 state.set_bundle_error(format!("大数据自动更新失败：{error}"));
                 emit_status_updated(&app_for_sync, &state);
                 tracing::debug!("后台检查胜率库跳过: {error}");
+                bundle_failed = true;
             }
-            tokio::time::sleep(Duration::from_secs(DATA_CHECK_INTERVAL_SECS)).await;
+            let tencent_failed = state.tencent_error.lock().unwrap().is_some();
+            let interval = if bundle_failed {
+                DATA_RETRY_INTERVAL_SECS
+            } else if tencent_failed {
+                TENCENT_RETRY_INTERVAL_SECS
+            } else {
+                DATA_CHECK_INTERVAL_SECS
+            };
+            tokio::time::sleep(Duration::from_secs(interval)).await;
         }
     });
 
@@ -258,10 +336,18 @@ fn xcap_probe(layout: Option<LayoutConfig>) -> Result<Option<ProbeFrame>, String
 pub(crate) fn capture_probe(
     layout_dir: &Path,
     allow_full_frame: bool,
-) -> Result<Option<ProbeFrame>, String> {
+) -> Result<CaptureProbe, String> {
     enable_per_monitor_v2().map_err(|error| error.to_string())?;
     let hwnd = find_lol_window().map_err(|error| error.to_string())?;
     let area = client_area_from_hwnd(hwnd).map_err(|error| error.to_string())?;
+
+    let shop_open = match probe_shop_open(&area) {
+        Ok(gate) => gate.passed,
+        Err(error) => {
+            tracing::debug!("商店视觉探测失败: {error}");
+            false
+        }
+    };
 
     let mut loaded_layout: Option<LayoutConfig> = None;
     let layout_file = layout_path(layout_dir, area.width, area.height);
@@ -273,16 +359,20 @@ pub(crate) fn capture_probe(
                     let screen_y = area.screen_y + band.y as i32;
                     match capture_screen_rect(screen_x, screen_y, band.width, band.height) {
                         Ok(image) if !is_blank_frame(&image) => {
-                            return Ok(Some(ProbeFrame {
-                                client_area: area,
-                                image,
-                                band: Some(ProbeBand {
-                                    layout: layout.clone(),
-                                    origin_x: band.x,
-                                    origin_y: band.y,
+                            return Ok(CaptureProbe {
+                                frame: Some(ProbeFrame {
+                                    client_area: area,
+                                    image,
+                                    band: Some(ProbeBand {
+                                        layout: layout.clone(),
+                                        origin_x: band.x,
+                                        origin_y: band.y,
+                                    }),
+                                    full_frame: false,
                                 }),
-                                full_frame: false,
-                            }));
+                                client_area: area,
+                                shop_open,
+                            });
                         }
                         Ok(_) => tracing::debug!("GDI 标题带截到空白帧，回退整窗截屏"),
                         Err(error) => {
@@ -297,10 +387,14 @@ pub(crate) fn capture_probe(
     }
 
     if !allow_full_frame {
-        return Ok(None);
+        return Ok(CaptureProbe {
+            frame: None,
+            client_area: area,
+            shop_open,
+        });
     }
-    match capture_screen_rect(area.screen_x, area.screen_y, area.width, area.height) {
-        Ok(image) if !is_blank_frame(&image) => Ok(Some(ProbeFrame {
+    let frame = match capture_screen_rect(area.screen_x, area.screen_y, area.width, area.height) {
+        Ok(image) if !is_blank_frame(&image) => Some(ProbeFrame {
             client_area: area,
             image,
             band: loaded_layout.map(|layout| ProbeBand {
@@ -309,15 +403,93 @@ pub(crate) fn capture_probe(
                 origin_y: 0,
             }),
             full_frame: true,
-        })),
+        }),
         Ok(_) => {
             tracing::debug!("GDI 整帧截到空白帧，回退 WGC 截屏");
-            xcap_probe(loaded_layout)
+            xcap_probe(loaded_layout)?
         }
         Err(error) => {
             tracing::debug!("GDI 整帧截屏失败，回退 WGC 截屏: {error}");
-            xcap_probe(loaded_layout)
+            xcap_probe(loaded_layout)?
         }
+    };
+    let client_area = frame.as_ref().map(|frame| frame.client_area).unwrap_or(area);
+    Ok(CaptureProbe {
+        frame,
+        client_area,
+        shop_open,
+    })
+}
+
+fn probe_shop_only() -> Option<(ClientArea, bool)> {
+    enable_per_monitor_v2().ok()?;
+    let hwnd = find_lol_window().ok()?;
+    let area = client_area_from_hwnd(hwnd).ok()?;
+    let shop_open = match probe_shop_open(&area) {
+        Ok(gate) => gate.passed,
+        Err(error) => {
+            tracing::debug!("商店视觉探测失败: {error}");
+            false
+        }
+    };
+    Some((area, shop_open))
+}
+
+fn sync_item_hud(
+    app: &AppHandle,
+    state: &AppState,
+    watch: &mut WatchState,
+    bundle: &KnowledgeBundle,
+    context: &LiveMatchContext,
+    detected_shop_open: bool,
+    client_area: &ClientArea,
+) {
+    let shop_changed = watch.update_shop_state(detected_shop_open);
+    if item_hud_preview_active(state) {
+        return;
+    }
+    let item_enabled = state.item_hud_enabled.load(Ordering::SeqCst);
+    let always_show = state.item_hud_always_show.load(Ordering::SeqCst);
+    if !item_enabled {
+        if watch.item_payload_key.is_some() {
+            hide_item_hud(app);
+        }
+        watch.item_payload_key = None;
+        return;
+    }
+    let should_show = watch.shop_open || always_show;
+    if should_show {
+        let item_source = *state.item_source.lock().unwrap();
+        let item_mode = *state.item_hud_mode.lock().unwrap();
+        let tencent_generation = state.tencent_generation.load(Ordering::SeqCst);
+        let base_key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            bundle.meta.patch,
+            bundle.meta.seq,
+            context.hero.as_deref().unwrap_or(""),
+            item_source_key(item_source),
+            item_hud_mode_key(item_mode),
+            tencent_generation
+        );
+        let payload_key = item_hud_payload_key(
+            &base_key,
+            state.item_hud_preview_seq.load(Ordering::SeqCst),
+        );
+        if shop_changed || watch.item_payload_key.as_deref() != Some(&payload_key) {
+            if publish_item_hud(app, state, bundle, context, client_area) {
+                // 发布时会取消预览并递增 seq，按发布后的最新 seq 记录 key，
+                // 避免下一轮因 key 不匹配而无限重发。
+                watch.item_payload_key = Some(item_hud_payload_key(
+                    &base_key,
+                    state.item_hud_preview_seq.load(Ordering::SeqCst),
+                ));
+            } else {
+                watch.item_payload_key = None;
+            }
+        }
+    } else if watch.item_payload_key.is_some() {
+        hide_item_hud(app);
+        watch.item_payload_key = None;
     }
 }
 
@@ -335,17 +507,47 @@ async fn run_match_watcher(app: AppHandle) {
             if watch.displayed.take().is_some() {
                 hide_hud(&app);
             }
+            if !item_hud_preview_active(&state)
+                && (watch.item_payload_key.is_some() || watch.shop_open)
+            {
+                hide_item_hud(&app);
+            }
             watch.reset_match();
-            update_watcher_status(&app, &state, "paused", "自动识别已暂停，可按快捷键手动识别");
+            update_watcher_status(&app, &state, "paused", "已暂停");
             tokio::time::sleep(Duration::from_millis(1200)).await;
             continue;
         }
 
+        let card_hud_enabled = state.card_hud_enabled.load(Ordering::SeqCst);
         let Some(bundle) = state.current_bundle() else {
+            if watch.displayed.take().is_some() {
+                hide_hud(&app);
+            }
+            if !item_hud_preview_active(&state)
+                && (watch.item_payload_key.is_some() || watch.shop_open)
+            {
+                hide_item_hud(&app);
+            }
+            watch.reset_match();
             update_watcher_status(&app, &state, "syncing", "正在加载大数据…");
             tokio::time::sleep(Duration::from_millis(2000)).await;
             continue;
         };
+
+        // 知识库就绪后一次性后台预热全部核心/单件装备图标，避免首次开商店时等待联网下载。
+        let icon_warm_key = format!("{}|{}", bundle.meta.patch, bundle.meta.seq);
+        if watch.icons_warmed_patch.as_deref() != Some(&icon_warm_key) {
+            watch.icons_warmed_patch = Some(icon_warm_key);
+            let names = bundle_item_icon_names(&bundle);
+            if !names.is_empty() {
+                let store = state.item_icons.clone();
+                tauri::async_runtime::spawn(async move {
+                    for chunk in names.chunks(48) {
+                        store.resolve(chunk.to_vec()).await;
+                    }
+                });
+            }
+        }
 
         let poll_now = Instant::now();
         if poll_now >= next_context_at {
@@ -366,8 +568,13 @@ async fn run_match_watcher(app: AppHandle) {
             if watch.displayed.take().is_some() {
                 hide_hud(&app);
             }
+            if !item_hud_preview_active(&state)
+                && (watch.item_payload_key.is_some() || watch.shop_open)
+            {
+                hide_item_hud(&app);
+            }
             watch.reset_match();
-            update_watcher_status(&app, &state, "idle", "后台待命，等待进入海克斯大乱斗");
+            update_watcher_status(&app, &state, "idle", "等待进入海克斯大乱斗");
             tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
             continue;
         };
@@ -375,6 +582,11 @@ async fn run_match_watcher(app: AppHandle) {
         if !context.supports_augments() {
             if watch.displayed.take().is_some() {
                 hide_hud(&app);
+            }
+            if !item_hud_preview_active(&state)
+                && (watch.item_payload_key.is_some() || watch.shop_open)
+            {
+                hide_item_hud(&app);
             }
             watch.reset_match();
             update_watcher_status(
@@ -388,6 +600,16 @@ async fn run_match_watcher(app: AppHandle) {
             );
             tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
             continue;
+        }
+
+        // 记录最近英雄供主控台双源对照；离开对局时保留不清空。
+        if let Some(hero) = context
+            .hero
+            .as_deref()
+            .map(str::trim)
+            .filter(|hero| !hero.is_empty())
+        {
+            *state.last_hero.lock().unwrap() = Some(hero.to_string());
         }
 
         let hero_display = context.hero.as_deref().unwrap_or("对局中");
@@ -405,7 +627,66 @@ async fn run_match_watcher(app: AppHandle) {
             if watch.displayed.take().is_some() {
                 hide_hud(&app);
             }
+            if !item_hud_preview_active(&state) {
+                clear_item_hud(&app);
+            }
             watch.reset_match();
+        }
+
+        // 英雄确认后即后台预热该英雄核心/单件装备图标，打开商店时直接从本地缓存秒开。
+        let item_source = *state.item_source.lock().unwrap();
+        let tencent_generation = state.tencent_generation.load(Ordering::SeqCst);
+        let icon_hero_key = format!(
+            "{}|{}|{}",
+            context.hero.as_deref().unwrap_or(""),
+            item_source_key(item_source),
+            tencent_generation
+        );
+        if watch.icon_hero.as_deref() != Some(&icon_hero_key) {
+            watch.icon_hero = Some(icon_hero_key);
+            if let Some(payload) = build_item_hud_payload(&state, &bundle, context) {
+                let names = item_hud_icon_names(&payload);
+                if !names.is_empty() {
+                    let store = state.item_icons.clone();
+                    tauri::async_runtime::spawn(async move {
+                        store.resolve(names).await;
+                    });
+                }
+            }
+        }
+
+        // 当前源为腾讯国服且缓存缺该英雄时后台按需单抓，失败后同一英雄不每轮重试。
+        if item_source == ItemDataSource::Tencent {
+            if let Some(hero_id) = context
+                .hero
+                .as_deref()
+                .and_then(|hero| resolve_hero(&bundle, hero))
+                .map(|resolved| resolved.id)
+            {
+                let cache_missing = state
+                    .current_tencent_cache()
+                    .is_none_or(|cache| !cache.heroes.contains_key(&hero_id));
+                if cache_missing && !state.tencent_syncing.load(Ordering::SeqCst) {
+                    let attempt_key = format!("{hero_id}|{tencent_generation}");
+                    if watch.tencent_fetch_key.as_deref() != Some(&attempt_key) {
+                        watch.tencent_fetch_key = Some(attempt_key);
+                        let app_clone = app.clone();
+                        let state_clone = state.clone();
+                        let hero_id_clone = hero_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = fetch_single_tencent_hero(
+                                &app_clone,
+                                &state_clone,
+                                &hero_id_clone,
+                            )
+                            .await
+                            {
+                                tracing::debug!("按需抓取腾讯英雄装备数据失败: {error}");
+                            }
+                        });
+                    }
+                }
+            }
         }
 
         let activity_reason = pick_activity_reason(
@@ -440,6 +721,10 @@ async fn run_match_watcher(app: AppHandle) {
                 hide_hud_immediate(&app);
                 watch.hud_hidden_by_focus = true;
             }
+            if !item_hud_preview_active(&state) {
+                hide_item_hud_immediate(&app);
+            }
+            watch.reset_shop();
             watch.focus_paused = true;
             watch.active_until = None;
             watch.memo = None;
@@ -464,7 +749,7 @@ async fn run_match_watcher(app: AppHandle) {
             watch.pending_combo = None;
             watch.backoff_until = None;
             watch.reset_zero_match_backoff();
-            if watch.hud_hidden_by_focus {
+            if watch.hud_hidden_by_focus && card_hud_enabled {
                 let restore = find_lol_window()
                     .ok()
                     .and_then(|hwnd| client_area_from_hwnd(hwnd).ok());
@@ -485,28 +770,50 @@ async fn run_match_watcher(app: AppHandle) {
         }
 
         let now = Instant::now();
-        if let Some(until) = watch.backoff_until {
-            if now < until {
-                tokio::time::sleep(until.duration_since(now)).await;
-                continue;
-            }
+        let ocr_backoff_active = watch
+            .backoff_until
+            .is_some_and(|until| now < until);
+        if !ocr_backoff_active {
             watch.backoff_until = None;
         }
+        let shop_fast_poll =
+            watch.displayed.is_none() && (watch.shop_open || watch.shop_hits > 0);
+        if ocr_backoff_active || shop_fast_poll {
+            let probed = tokio::task::spawn_blocking(probe_shop_only).await;
+            if let Ok(Some((area, shop_open))) = probed {
+                sync_item_hud(
+                    &app,
+                    &state,
+                    &mut watch,
+                    bundle.as_ref(),
+                    context,
+                    shop_open,
+                    &area,
+                );
+            }
+            let wait = if ocr_backoff_active {
+                watch
+                    .backoff_until
+                    .map(|until| until.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default()
+                    .min(Duration::from_millis(SHOP_POLL_MS))
+            } else {
+                Duration::from_millis(SHOP_POLL_MS)
+            };
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         let active = watch.active_until.is_some_and(|until| now < until);
-        let allow_full_frame = active || watch.displayed.is_some();
+        let allow_full_frame = card_hud_enabled && (active || watch.displayed.is_some());
 
         let started = Instant::now();
         let layout_dir = state.layout_dir.clone();
-        let probe = match tokio::task::spawn_blocking(move || {
+        let capture = match tokio::task::spawn_blocking(move || {
             capture_probe(&layout_dir, allow_full_frame)
         })
         .await
         {
-            Ok(Ok(Some(probe))) => probe,
-            Ok(Ok(None)) => {
-                tokio::time::sleep(Duration::from_millis(HEARTBEAT_POLL_MS)).await;
-                continue;
-            }
+            Ok(Ok(capture)) => capture,
             Ok(Err(error)) => {
                 tracing::debug!("截屏失败: {error}");
                 tokio::time::sleep(Duration::from_millis(ACTIVE_POLL_MS)).await;
@@ -519,6 +826,35 @@ async fn run_match_watcher(app: AppHandle) {
             }
         };
 
+        sync_item_hud(
+            &app,
+            &state,
+            &mut watch,
+            bundle.as_ref(),
+            context,
+            capture.shop_open,
+            &capture.client_area,
+        );
+        if watch.displayed.is_none() && (watch.shop_open || watch.shop_hits > 0) {
+            tokio::time::sleep(Duration::from_millis(SHOP_POLL_MS)).await;
+            continue;
+        }
+
+        if !card_hud_enabled {
+            if watch.displayed.take().is_some() {
+                hide_hud(&app);
+            }
+            watch.clear_transient();
+            watch.miss_streak = 0;
+            watch.hud_hidden_by_focus = false;
+            tokio::time::sleep(Duration::from_millis(HEARTBEAT_POLL_MS)).await;
+            continue;
+        }
+
+        let Some(probe) = capture.frame else {
+            tokio::time::sleep(Duration::from_millis(HEARTBEAT_POLL_MS)).await;
+            continue;
+        };
         let full_frame = probe.full_frame;
         let (fingerprint, gate, fingerprint_source, current_layout) = if full_frame {
             let gate = probe.band.as_ref().map(|band| {
@@ -672,7 +1008,7 @@ async fn run_match_watcher(app: AppHandle) {
                         &app,
                         &state,
                         "paused",
-                        format!("识图引擎未就绪：{error}"),
+                        format!("识别引擎未就绪：{error}"),
                     );
                     tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
                     continue;
@@ -1272,5 +1608,45 @@ mod tests {
             Some(3),
             expired
         ));
+    }
+
+    #[test]
+    fn item_hud_payload_key_changes_across_preview_generation_without_republish_loop() {
+        let base_key = "test|1|安妮|aramhex|full|0";
+        // 发布后按 publish_item_hud 递增后的最新 seq 记录；下一轮 seq 不变时 key 相同，不重发。
+        let after_publish = item_hud_payload_key(base_key, 2);
+        assert_eq!(item_hud_payload_key(base_key, 2), after_publish);
+        // 预览开始/取消会递增 seq，旧 key 与当前 key 不同，预览结束后可重新发布真实内容。
+        assert_ne!(item_hud_payload_key(base_key, 3), after_publish);
+    }
+
+    #[test]
+    fn shop_detection_debounces_open_and_close_transitions() {
+        let mut state = WatchState::new();
+        // 连续两次命中确认打开。
+        assert!(!state.update_shop_state(true));
+        assert!(!state.shop_open);
+        assert!(state.update_shop_state(true));
+        assert!(state.shop_open);
+        assert!(!state.update_shop_state(true));
+        assert!(state.shop_open);
+
+        // 单次误判不关闭，连续未命中才关闭。
+        assert!(!state.update_shop_state(false));
+        assert!(state.shop_open);
+        assert!(state.update_shop_state(false));
+        assert!(!state.shop_open);
+
+        // 闪烁后重新计数，避免单帧噪声反复开关。
+        assert!(!state.update_shop_state(true));
+        assert!(!state.update_shop_state(false));
+        assert!(!state.update_shop_state(true));
+        assert!(state.update_shop_state(true));
+        assert!(state.shop_open);
+
+        state.item_payload_key = Some("patch|seq|hero".to_string());
+        state.reset_shop();
+        assert!(!state.shop_open);
+        assert!(state.item_payload_key.is_none());
     }
 }

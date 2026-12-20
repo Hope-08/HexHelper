@@ -1,6 +1,6 @@
 pub mod analysis;
 pub mod commands;
-pub mod hotkeys;
+pub mod item_icons;
 pub mod models_api;
 pub mod portable;
 pub mod service;
@@ -9,13 +9,10 @@ pub mod state;
 pub mod watcher;
 pub mod win32_ext;
 
-use hexhelper_core::HotkeyConfig;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
-use tauri_plugin_global_shortcut::ShortcutState;
 
-use crate::hotkeys::HotkeyAction;
 use crate::state::AppState;
 
 pub fn run() {
@@ -33,48 +30,25 @@ pub fn run() {
         .try_init();
 
     let state = AppState::new();
-    let mut initial_hotkeys = state.hotkeys.lock().unwrap().clone();
-    if hotkeys::validate_hotkeys(&initial_hotkeys).is_err() {
-        initial_hotkeys = HotkeyConfig::default();
-        *state.hotkeys.lock().unwrap() = initial_hotkeys.clone();
-    }
-
-    let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
-        .with_shortcuts([
-            initial_hotkeys.trigger_analyze.as_str(),
-            initial_hotkeys.toggle_visibility.as_str(),
-        ])
-        .expect("已校验的全局热键必须可解析")
-        .with_handler(|app, shortcut, event| {
-            if event.state != ShortcutState::Pressed {
-                return;
-            }
-            let state = app.state::<AppState>();
-            let hotkeys = state.hotkeys.lock().unwrap().clone();
-            let Some(action) = hotkeys::matches_action(shortcut, &hotkeys) else {
-                return;
-            };
-            match action {
-                HotkeyAction::Analyze => {
-                    if let Err(message) = service::trigger_manual_analysis(app) {
-                        service::emit_notice(app, message);
-                    }
-                }
-                HotkeyAction::ToggleVisibility => {
-                    if let Err(message) = service::toggle_hud_visibility(app) {
-                        service::emit_notice(app, message);
-                    }
-                }
-            }
-        })
-        .build();
 
     tauri::Builder::default()
         .manage(state)
-        .plugin(shortcut_plugin)
         .setup(move |app| {
             service::init_hud_window(app.handle());
+            service::init_item_hud_window(app.handle());
             service::apply_main_window_scale(app.handle());
+            let icon_state = app.state::<AppState>().inner().clone();
+            let preview_source = *icon_state.item_source.lock().unwrap();
+            let preview_mode = *icon_state.item_hud_mode.lock().unwrap();
+            let preview_icons = crate::service::item_hud_icon_names(
+                &crate::service::preview_item_hud_payload(preview_source, preview_mode),
+            );
+            tauri::async_runtime::spawn(async move {
+                icon_state.item_icons.warm().await;
+                if !preview_icons.is_empty() {
+                    icon_state.item_icons.resolve(preview_icons).await;
+                }
+            });
 
             // 点主控窗右上角关闭按钮默认缩进系统托盘；跨显示器移动时，等拖动停止后再按新屏幕重新适配。
             if let Some(main_win) = app.get_webview_window("main") {
@@ -114,26 +88,16 @@ pub fn run() {
                 });
             }
 
-            // 构建系统托盘
+            // 构建系统托盘：仅保留打开主控台与彻底退出。
             let show_item = MenuItem::with_id(app, "show", "打开 HexHelper", true, None::<&str>)?;
-            let analyze_item =
-                MenuItem::with_id(app, "analyze", "立即识卡", true, None::<&str>)?;
-            let preview_item =
-                MenuItem::with_id(app, "preview", "预览悬浮条样式", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &analyze_item, &preview_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("hexhelper-tray")
                 .menu(&menu)
                 .tooltip("HexHelper · 海克斯大乱斗助手")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => service::show_main_window(app),
-                    "analyze" => {
-                        let _ = service::trigger_manual_analysis(app);
-                    }
-                    "preview" => {
-                        let _ = service::trigger_hud_preview(app);
-                    }
                     "quit" => {
                         app.exit(0);
                     }
@@ -163,11 +127,17 @@ pub fn run() {
             commands::get_status,
             commands::set_auto_detect,
             commands::set_hud_theme,
+            commands::set_item_source,
+            commands::set_item_hud_mode,
+            commands::set_item_hud_enabled,
+            commands::set_item_hud_always_show,
+            commands::set_card_hud_enabled,
+            commands::get_item_comparison,
             commands::preview_hud,
-            commands::trigger_manual_analyze,
+            commands::preview_item_hud,
+            commands::resolve_item_icons,
             commands::get_settings,
             commands::save_settings,
-            commands::save_hotkeys,
             commands::list_models,
             commands::test_llm_connection,
             commands::check_sync_data,

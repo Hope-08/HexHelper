@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use super::LlmError;
@@ -15,8 +13,6 @@ pub struct AdviceResponse {
     #[serde(default)]
     pub counter_note: String,
     #[serde(default)]
-    pub build_shift: String,
-    #[serde(default)]
     pub confidence: String,
 }
 
@@ -25,7 +21,6 @@ pub struct AdviceHero {
     pub name: String,
     pub title: String,
     pub win_rate: f64,
-    pub core_builds: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,32 +56,12 @@ pub const SYSTEM_PROMPT: &str = "你是《英雄联盟》海克斯大乱斗（AR
 2) 若海克斯原文中无明确联动机制，synergy 必须写“无明显质变”。3) 结合 Wilson 置信下界、样本量、标签与敌方阵容给出稳健选择。\
 4) 只输出一个纯 JSON 对象，不要 Markdown 代码围栏或任何解释文字。\
 JSON 字段：pick（推荐海克斯名称，必须来自候选列表）、should_reroll（布尔）、synergy（与已选海克斯联动点）、\
-counter_note（针对敌方阵容的考量）、build_shift（出装变阵或技能绑定提醒）、confidence（高/中/低）。\
-其中 synergy、counter_note、build_shift 三项中文合计不超过 120 字。";
+counter_note（针对敌方阵容的考量）、confidence（高/中/低）。\
+其中 synergy、counter_note 两项中文合计不超过 120 字。";
 
 const DESCRIPTION_LIMIT: usize = 160;
 /// AI 建议说明字段的长度上限，避免模型异常输出超长文本回显到 HUD。
 const ADVICE_NOTE_CHAR_LIMIT: usize = 120;
-
-pub fn localize_core_builds(
-    core_builds: &[Vec<String>],
-    items: &BTreeMap<String, String>,
-) -> Vec<Vec<String>> {
-    core_builds
-        .iter()
-        .map(|build| {
-            build
-                .iter()
-                .map(|item_id| {
-                    items
-                        .get(item_id)
-                        .cloned()
-                        .unwrap_or_else(|| item_id.clone())
-                })
-                .collect()
-        })
-        .collect()
-}
 
 pub fn build_prompt(request: &AdviceRequest) -> (String, String) {
     let mut user = String::new();
@@ -96,19 +71,6 @@ pub fn build_prompt(request: &AdviceRequest) -> (String, String) {
         request.hero.title,
         request.hero.win_rate * 100.0
     ));
-    if !request.hero.core_builds.is_empty() {
-        let builds = request
-            .hero
-            .core_builds
-            .iter()
-            .take(3)
-            .map(|items| items.join("-"))
-            .collect::<Vec<_>>()
-            .join(" / ");
-        user.push_str(&format!("【核心三件套参考】{builds}\n"));
-    } else {
-        user.push_str("【核心三件套参考】暂无\n");
-    }
 
     user.push_str("【已选海克斯原文】\n");
     if request.picked.is_empty() {
@@ -158,7 +120,7 @@ pub fn build_prompt(request: &AdviceRequest) -> (String, String) {
     }
 
     user.push_str(
-        "请只返回如下纯 JSON：{\"pick\":\"候选海克斯名称\",\"should_reroll\":false,\"synergy\":\"...\",\"counter_note\":\"...\",\"build_shift\":\"...\",\"confidence\":\"高\"}",
+        "请只返回如下纯 JSON：{\"pick\":\"候选海克斯名称\",\"should_reroll\":false,\"synergy\":\"...\",\"counter_note\":\"...\",\"confidence\":\"高\"}",
     );
 
     (SYSTEM_PROMPT.to_string(), user)
@@ -182,7 +144,6 @@ pub fn parse_advice_json(raw: &str) -> Result<AdviceResponse, LlmError> {
     })?;
     advice.synergy = truncate_chars(&advice.synergy, ADVICE_NOTE_CHAR_LIMIT);
     advice.counter_note = truncate_chars(&advice.counter_note, ADVICE_NOTE_CHAR_LIMIT);
-    advice.build_shift = truncate_chars(&advice.build_shift, ADVICE_NOTE_CHAR_LIMIT);
     Ok(advice)
 }
 
@@ -252,7 +213,7 @@ mod tests {
 
     #[test]
     fn parses_plain_fenced_and_wrapped_json() {
-        let body = r#"{"pick":"无限循环往复","should_reroll":false,"synergy":"无明显质变","counter_note":"敌方前排较多","build_shift":"正常出装","confidence":"高"}"#;
+        let body = r#"{"pick":"无限循环往复","should_reroll":false,"synergy":"无明显质变","counter_note":"敌方前排较多","confidence":"高"}"#;
         let plain = parse_advice_json(body).unwrap();
         assert_eq!(plain.pick, "无限循环往复");
         assert!(!plain.should_reroll);
@@ -262,6 +223,17 @@ mod tests {
 
         let wrapped = format!("好的，建议如下：\n{body}\n请参考。");
         assert_eq!(parse_advice_json(&wrapped).unwrap(), plain);
+    }
+
+    #[test]
+    fn parse_ignores_legacy_build_shift_field() {
+        let parsed = parse_advice_json(
+            r#"{"pick":"珠光护手","synergy":"联动","counter_note":"阵容","build_shift":"旧版出装字段","confidence":"高"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.pick, "珠光护手");
+        assert_eq!(parsed.synergy, "联动");
+        assert_eq!(parsed.counter_note, "阵容");
     }
 
     #[test]
@@ -282,50 +254,24 @@ mod tests {
     fn parse_truncates_overlong_advice_note_fields() {
         let long = "长".repeat(300);
         let body = format!(
-            r#"{{"pick":"珠光护手","synergy":"{long}","counter_note":"{long}","build_shift":"{long}","confidence":"高"}}"#
+            r#"{{"pick":"珠光护手","synergy":"{long}","counter_note":"{long}","confidence":"高"}}"#
         );
         let parsed = parse_advice_json(&body).unwrap();
         assert_eq!(parsed.pick, "珠光护手");
         assert_eq!(parsed.confidence, "高");
-        for field in [&parsed.synergy, &parsed.counter_note, &parsed.build_shift] {
+        for field in [&parsed.synergy, &parsed.counter_note] {
             assert_eq!(field.chars().count(), ADVICE_NOTE_CHAR_LIMIT + 1);
             assert!(field.ends_with('…'));
         }
     }
 
     #[test]
-    fn localize_core_builds_maps_item_ids_and_falls_back_to_raw_id() {
-        let mut items = BTreeMap::new();
-        items.insert("6655".to_string(), "卢登的回声".to_string());
-        items.insert("3089".to_string(), "灭世者的死亡之帽".to_string());
-        let localized = localize_core_builds(
-            &[vec!["6655".to_string(), "3089".to_string(), "9999".to_string()]],
-            &items,
-        );
-        assert_eq!(
-            localized,
-            vec![vec![
-                "卢登的回声".to_string(),
-                "灭世者的死亡之帽".to_string(),
-                "9999".to_string()
-            ]]
-        );
-    }
-
-    #[test]
     fn prompt_contains_authoritative_context_and_anti_hallucination_rules() {
-        let mut items = BTreeMap::new();
-        items.insert("6655".to_string(), "卢登的回声".to_string());
-        items.insert("3089".to_string(), "灭世者的死亡之帽".to_string());
         let request = AdviceRequest {
             hero: AdviceHero {
                 name: "拉克丝".to_string(),
                 title: "光辉女郎".to_string(),
                 win_rate: 0.489896,
-                core_builds: localize_core_builds(
-                    &[vec!["6655".to_string(), "3089".to_string()]],
-                    &items,
-                ),
             },
             picked: vec![AdvicePickedAugment {
                 name: "珠光护手".to_string(),
@@ -348,9 +294,10 @@ mod tests {
         let (system, user) = build_prompt(&request);
         assert!(system.contains("禁止编造"));
         assert!(system.contains("无明显质变"));
+        assert!(!system.contains("build_shift"));
         assert!(user.contains("拉克丝"));
-        assert!(user.contains("核心三件套参考"));
-        assert!(user.contains("卢登的回声-灭世者的死亡之帽"));
+        assert!(!user.contains("核心三件套参考"));
+        assert!(!user.contains("build_shift"));
         assert!(user.contains("珠光护手"));
         assert!(user.contains("无限循环往复"));
         assert!(user.contains("high_elo_gem"));

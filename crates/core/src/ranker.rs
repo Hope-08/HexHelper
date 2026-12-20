@@ -6,6 +6,11 @@ use crate::data::{AugmentInfo, AugmentStat, HeroInfo, KnowledgeBundle};
 
 pub const WILSON_Z_95: f64 = 1.96;
 pub const MATCH_THRESHOLD: f64 = 0.65;
+/// 两字卡名单字 OCR 误识别时，编辑距离得分仅 0.5，低于常规阈值。
+/// 仅在同位置恰好命中 1 字且候选唯一时采用该兜底分。
+const SHORT_NAME_OCR_FALLBACK_SCORE: f64 = 0.72;
+/// OCR 常把长名称末尾截断；当候选名称以查询为前缀时略加权，避免被更短的包含项抢走。
+const PREFIX_TRUNCATION_BONUS: f64 = 0.02;
 
 pub const GEM_MIN_TOP_GAMES: u64 = 30;
 pub const GEM_MIN_DELTA: f64 = 0.025;
@@ -271,10 +276,42 @@ pub fn resolve_augment(bundle: &KnowledgeBundle, query: &str) -> Option<Resolved
             match_score: 1.0,
         });
     }
+    // 先按原始名称精确匹配，区分归一化后相同的名称（如「罪恶快感」与「罪恶快感！」）。
+    if let Some((id, augment)) = bundle
+        .augments
+        .iter()
+        .find(|(_, augment)| augment.name.trim() == trimmed)
+    {
+        return Some(ResolvedAugment {
+            id: id.clone(),
+            name: augment.name.clone(),
+            rarity: augment.rarity.clone(),
+            match_score: 1.0,
+        });
+    }
     let query_norm = normalize_name(trimmed);
     let query_len = query_norm.chars().count();
     if query_len == 0 {
         return None;
+    }
+    // 「邦！」这类归一化后仅剩一个字的名称，只接受唯一精确归一化匹配，避免单字噪声误配。
+    if query_len == 1 {
+        let mut exact: Option<ResolvedAugment> = None;
+        for (id, augment) in &bundle.augments {
+            if normalize_name(&augment.name) != query_norm {
+                continue;
+            }
+            if exact.is_some() {
+                return None;
+            }
+            exact = Some(ResolvedAugment {
+                id: id.clone(),
+                name: augment.name.clone(),
+                rarity: augment.rarity.clone(),
+                match_score: 1.0,
+            });
+        }
+        return exact;
     }
     let mut best: Option<ResolvedAugment> = None;
     for (id, augment) in &bundle.augments {
@@ -284,9 +321,12 @@ pub fn resolve_augment(bundle: &KnowledgeBundle, query: &str) -> Option<Resolved
         if query_len < 2 || query_len * 5 < name_len * 3 {
             continue;
         }
-        let score = similarity_normalized(&query_norm, &name_norm);
+        let mut score = similarity_normalized(&query_norm, &name_norm);
         if score < MATCH_THRESHOLD {
             continue;
+        }
+        if name_len > query_len && name_norm.starts_with(&query_norm) {
+            score = (score + PREFIX_TRUNCATION_BONUS).min(1.0);
         }
         let better = match &best {
             None => true,
@@ -301,7 +341,53 @@ pub fn resolve_augment(bundle: &KnowledgeBundle, query: &str) -> Option<Resolved
             });
         }
     }
+    if query_len == 2 {
+        if let Some(fallback) = resolve_short_augment_fallback(bundle, &query_norm) {
+            if best
+                .as_ref()
+                .is_none_or(|current| fallback.match_score > current.match_score)
+            {
+                best = Some(fallback);
+            }
+        }
+    }
     best
+}
+
+/// 两字海克斯单字误识别兜底：同位置命中 1 字且全部两字候选中仅有一个满足时匹配，
+/// 例如「注模」→「注魔」、「可血」→「渴血」；存在多个候选时放弃以避免误配。
+fn resolve_short_augment_fallback(
+    bundle: &KnowledgeBundle,
+    query_norm: &str,
+) -> Option<ResolvedAugment> {
+    let query_chars: Vec<char> = query_norm.chars().collect();
+    if query_chars.len() != 2 {
+        return None;
+    }
+    let mut found: Option<ResolvedAugment> = None;
+    for (id, augment) in &bundle.augments {
+        let name_norm = normalize_name(&augment.name);
+        let chars: Vec<char> = name_norm.chars().collect();
+        if chars.len() != 2 {
+            continue;
+        }
+        let same_position = (0..2)
+            .filter(|&index| chars[index] == query_chars[index])
+            .count();
+        if same_position != 1 {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(ResolvedAugment {
+            id: id.clone(),
+            name: augment.name.clone(),
+            rarity: augment.rarity.clone(),
+            match_score: SHORT_NAME_OCR_FALLBACK_SCORE,
+        });
+    }
+    found
 }
 
 pub fn rank_candidates(
@@ -435,6 +521,74 @@ mod tests {
         assert!(name_similarity("完全无关", "秘术冲拳") < MATCH_THRESHOLD);
     }
 
+    #[test]
+    fn resolves_short_augment_names_with_single_ocr_character_error() {
+        let mut bundle = sample_bundle();
+        for (id, name, rarity) in [
+            ("2016", "注魔", "silver"),
+            ("1138", "渴血", "silver"),
+            ("1007", "大力", "silver"),
+            ("3018", "大腕", "prismatic"),
+        ] {
+            bundle.augments.insert(
+                id.to_string(),
+                AugmentInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    rarity: rarity.to_string(),
+                    description: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
+        let note = resolve_augment(&bundle, "注模").expect("注模应兜底匹配到注魔");
+        assert_eq!(note.name, "注魔");
+        assert_eq!(note.match_score, SHORT_NAME_OCR_FALLBACK_SCORE);
+        let blood = resolve_augment(&bundle, "可血").expect("可血应兜底匹配到渴血");
+        assert_eq!(blood.name, "渴血");
+        // 同位置命中多个两字候选时放弃兜底，避免误配。
+        assert!(resolve_augment(&bundle, "大打").is_none());
+        assert_eq!(
+            resolve_augment(&bundle, "注魔")
+                .expect("exact match")
+                .match_score,
+            1.0
+        );
+    }
+
+    #[test]
+    fn resolves_special_names_and_truncated_prefixes() {
+        let mut bundle = sample_bundle();
+        for (id, name, rarity) in [
+            ("1322", "罪恶快感", "gold"),
+            ("3004", "罪恶快感！", "gold"),
+            ("2111", "邦！", "gold"),
+            ("1402", "属性叠属性叠属性！", "prismatic"),
+            ("1403", "属性叠属性！", "gold"),
+            ("1404", "属性！", "silver"),
+        ] {
+            bundle.augments.insert(
+                id.to_string(),
+                AugmentInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    rarity: rarity.to_string(),
+                    description: String::new(),
+                    icon_path: String::new(),
+                },
+            );
+        }
+        // 归一化后重复的名称按原始标点区分。
+        assert_eq!(resolve_augment(&bundle, "罪恶快感").unwrap().id, "1322");
+        assert_eq!(resolve_augment(&bundle, "罪恶快感！").unwrap().id, "3004");
+        // 归一化后仅剩单字的名称允许精确匹配。
+        assert_eq!(resolve_augment(&bundle, "邦").unwrap().id, "2111");
+        assert_eq!(resolve_augment(&bundle, "邦！").unwrap().id, "2111");
+        // 长名称被 OCR 截断为前缀时，优先匹配长名称而不是更短的包含项。
+        assert_eq!(resolve_augment(&bundle, "属性叠属性叠").unwrap().id, "1402");
+        assert_eq!(resolve_augment(&bundle, "属性叠属性！").unwrap().id, "1403");
+    }
+
     fn sample_bundle() -> KnowledgeBundle {
         let mut heroes = BTreeMap::new();
         for (id, name, title, wr) in [
@@ -519,10 +673,12 @@ mod tests {
                 hero_count: heroes.len(),
                 augment_count: augments.len(),
                 described_augment_count: 0,
+                item_ranking_version: crate::ITEM_RANKING_VERSION,
             },
             heroes,
             items: BTreeMap::new(),
             item_icons: BTreeMap::new(),
+            hero_top_items: BTreeMap::new(),
             augments,
             hero_augments,
             top_hero_augments: hero_top,

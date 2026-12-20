@@ -7,10 +7,9 @@ use hexhelper_capture::{
     DEFAULT_OCR_DIR, SAMPLE_AUGMENT_NAMES,
 };
 use hexhelper_core::{
-    load_bundle, localize_core_builds, rank_candidates, resolve_augment, resolve_hero,
-    sync_and_save, AdviceCandidate, AdviceHero, AdvicePickedAugment, AdviceRequest, AppConfig,
-    CandidateScore, KnowledgeBundle, LlmAdvisor, LlmClient, ResolvedHero, SyncSource, Tag,
-    DEFAULT_CACHE_PATH,
+    load_bundle, rank_candidates, resolve_augment, resolve_hero, sync_and_save, AdviceCandidate,
+    AdviceHero, AdvicePickedAugment, AdviceRequest, AppConfig, CandidateScore, KnowledgeBundle,
+    LlmAdvisor, LlmClient, ResolvedHero, SyncSource, Tag, DEFAULT_CACHE_PATH,
 };
 use hexhelper_lol_api::{FixtureGameStateSource, GameStateSource};
 
@@ -438,18 +437,6 @@ async fn call_llm_advisor(
         .map(|enemy| resolve_hero_display(bundle, enemy))
         .collect();
 
-    let raw_core_builds = bundle
-        .heroes
-        .get(&resolved_hero.id)
-        .map(|item| {
-            item.core_builds
-                .iter()
-                .take(3)
-                .map(|build| build.items.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let core_builds = localize_core_builds(&raw_core_builds, &bundle.items);
     let hero_win_rate = bundle
         .heroes
         .get(&resolved_hero.id)
@@ -461,7 +448,6 @@ async fn call_llm_advisor(
             name: resolved_hero.name.clone(),
             title: resolved_hero.title.clone(),
             win_rate: hero_win_rate,
-            core_builds,
         },
         picked: picked_augments,
         candidates: advice_candidates,

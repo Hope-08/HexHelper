@@ -4,12 +4,12 @@ pub mod prompt;
 
 pub use client::LlmClient;
 pub use config::{
-    AppConfig, ConfigError, HotkeyConfig, LlmConfig, LlmProfile, Protocol, ReasoningEffort,
-    ResolvedLlmProfile,
+    AppConfig, ConfigError, ItemDataSource, ItemHudMode, LlmConfig, LlmProfile, Protocol,
+    ReasoningEffort, ResolvedLlmProfile,
 };
 pub use prompt::{
-    build_prompt, localize_core_builds, parse_advice_json, AdviceCandidate, AdviceHero,
-    AdvicePickedAugment, AdviceRequest, AdviceResponse, SYSTEM_PROMPT,
+    build_prompt, parse_advice_json, AdviceCandidate, AdviceHero, AdvicePickedAugment,
+    AdviceRequest, AdviceResponse, SYSTEM_PROMPT,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -53,8 +53,8 @@ mod tests {
     use crate::test_support::{start_mock, MockRequest, MockResponse};
     use std::collections::HashMap;
 
-    const ADVICE_JSON: &str = r#"{"pick":"无限循环往复","should_reroll":false,"synergy":"无明显质变","counter_note":"敌方前排较多","build_shift":"正常出装","confidence":"高"}"#;
-    const FENCED_ADVICE: &str = "```json\n{\"pick\":\"无限循环往复\",\"should_reroll\":false,\"synergy\":\"无明显质变\",\"counter_note\":\"敌方前排较多\",\"build_shift\":\"正常出装\",\"confidence\":\"高\"}\n```";
+    const ADVICE_JSON: &str = r#"{"pick":"无限循环往复","should_reroll":false,"synergy":"无明显质变","counter_note":"敌方前排较多","confidence":"高"}"#;
+    const FENCED_ADVICE: &str = "```json\n{\"pick\":\"无限循环往复\",\"should_reroll\":false,\"synergy\":\"无明显质变\",\"counter_note\":\"敌方前排较多\",\"confidence\":\"高\"}\n```";
 
     fn sample_request() -> AdviceRequest {
         AdviceRequest {
@@ -62,7 +62,6 @@ mod tests {
                 name: "拉克丝".to_string(),
                 title: "光辉女郎".to_string(),
                 win_rate: 0.489896,
-                core_builds: vec![vec!["6655".to_string(), "3089".to_string()]],
             },
             picked: vec![AdvicePickedAugment {
                 name: "珠光护手".to_string(),

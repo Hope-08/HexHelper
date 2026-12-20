@@ -1,4 +1,10 @@
 {
+  "auto_detect": true,
+  "item_source": "aramhex",
+  "item_hud_mode": "full",
+  "item_hud_enabled": true,
+  "item_hud_always_show": false,
+  "card_hud_enabled": true,
   "llm": {
     "enabled": true,
     "active_profile": "default",

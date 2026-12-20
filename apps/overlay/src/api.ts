@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Bootstrap,
-  HotkeyConfig,
+  ItemComparisonView,
+  ItemDataSource,
+  ItemHudMode,
   ListModelsRequest,
   ProjectTheme,
   SaveSettingsRequest,
@@ -31,12 +33,19 @@ export const api = {
   setAutoDetect: (enabled: boolean) => call<boolean>("set_auto_detect", { enabled }),
   setHudTheme: (theme: ProjectTheme) => call<string>("set_hud_theme", { theme }),
   previewHud: () => call<void>("preview_hud"),
-  triggerManualAnalyze: () => call<void>("trigger_manual_analyze"),
+  previewItemHud: () => call<void>("preview_item_hud"),
+  resolveItemIcons: (names: string[]) =>
+    call<Record<string, string>>("resolve_item_icons", { names }),
   getSettings: () => call<SettingsView>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) =>
     call<SettingsView>("save_settings", { request }),
-  saveHotkeys: (hotkeysInput: HotkeyConfig) =>
-    call<HotkeyConfig>("save_hotkeys", { hotkeysInput }),
+  setItemSource: (source: ItemDataSource) => call<void>("set_item_source", { source }),
+  setItemHudMode: (mode: ItemHudMode) => call<void>("set_item_hud_mode", { mode }),
+  setItemHudEnabled: (enabled: boolean) => call<void>("set_item_hud_enabled", { enabled }),
+  setItemHudAlwaysShow: (enabled: boolean) =>
+    call<void>("set_item_hud_always_show", { enabled }),
+  setCardHudEnabled: (enabled: boolean) => call<void>("set_card_hud_enabled", { enabled }),
+  getItemComparison: () => call<ItemComparisonView>("get_item_comparison"),
   listModels: (request: ListModelsRequest) =>
     call<string[]>("list_models", { request }),
   testLlmConnection: () => call<TestConnectionResult>("test_llm_connection"),
@@ -52,6 +61,10 @@ export const eventNames = {
   hudHide: "hud-hide",
   hudShow: "hud-show",
   hudTheme: "hud-theme",
+  itemHudData: "item-hud-data",
+  itemHudShow: "item-hud-show",
+  itemHudHide: "item-hud-hide",
+  itemHudClear: "item-hud-clear",
   watcherStatus: "watcher-status",
   statusUpdated: "status-updated",
   notice: "app-notice",

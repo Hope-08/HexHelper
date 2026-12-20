@@ -41,7 +41,6 @@ export interface FastHeroView {
   name: string;
   title: string;
   win_rate: number;
-  core_builds: string[][];
 }
 
 export interface OcrSlotView {
@@ -78,7 +77,6 @@ export interface AdviceResponse {
   should_reroll: boolean;
   synergy: string;
   counter_note: string;
-  build_shift: string;
   confidence: string;
 }
 
@@ -106,10 +104,47 @@ export interface AppNoticePayload {
   message: string;
 }
 
-export interface HotkeyConfig {
-  trigger_analyze: string;
-  toggle_click_through: string;
-  toggle_visibility: string;
+export type ItemDataSource = "aramhex" | "tencent";
+export type ItemHudMode = "full" | "compact";
+
+export interface ItemHudCoreRow {
+  rank: number;
+  items: string[];
+  win_rate: number;
+  games: number | null;
+  pick_rate: number | null;
+  low_sample: boolean;
+  low_share: boolean;
+}
+
+export interface ItemHudTopItem {
+  rank: number;
+  item_id: string;
+  name: string;
+  win_rate: number;
+  games: number | null;
+  pick_rate: number | null;
+  low_sample: boolean;
+  low_share: boolean;
+}
+
+export interface ItemHudPayload {
+  hero_name: string;
+  source: ItemDataSource;
+  source_label: string;
+  band_label: string;
+  data_date: string;
+  mode: ItemHudMode;
+  tag: string;
+  syncing: boolean;
+  cores: ItemHudCoreRow[];
+  top10: ItemHudTopItem[];
+}
+
+export interface ItemComparisonView {
+  hero_name: string | null;
+  aramhex: ItemHudPayload | null;
+  tencent: ItemHudPayload | null;
 }
 
 export interface StatusView {
@@ -122,6 +157,10 @@ export interface StatusView {
   augment_count: number;
   ocr_ready: boolean;
   det_ready: boolean;
+  tencent_ready: boolean;
+  tencent_date: string | null;
+  tencent_hero_count: number;
+  tencent_error: string | null;
   portable_root: string;
   config_source: string;
   watcher: WatcherStatusPayload;
@@ -129,7 +168,6 @@ export interface StatusView {
 
 export interface Bootstrap {
   portable_root: string;
-  hotkeys: HotkeyConfig;
   auto_detect: boolean;
   hud_theme: string;
   status: StatusView;
@@ -174,7 +212,11 @@ export interface SettingsView {
   timeout_ms: number;
   profiles: ProfileView[];
   templates: ProfileTemplate[];
-  hotkeys: HotkeyConfig;
+  item_source: ItemDataSource;
+  item_hud_mode: ItemHudMode;
+  item_hud_enabled: boolean;
+  item_hud_always_show: boolean;
+  card_hud_enabled: boolean;
 }
 
 export interface ProfileInput {
@@ -195,7 +237,6 @@ export interface SaveSettingsRequest {
   active_profile: string;
   timeout_ms: number;
   profiles: ProfileInput[];
-  hotkeys: HotkeyConfig;
 }
 
 export interface TestConnectionResult {

@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hexhelper_core::{AdviceResponse, CandidateScore, LocalFallbackSummary, Protocol};
+use hexhelper_core::{
+    AdviceResponse, CandidateScore, ItemDataSource, ItemHudMode, LocalFallbackSummary, Protocol,
+};
 use serde::Serialize;
 
 use crate::portable::LoadedConfig;
@@ -81,7 +83,7 @@ pub enum SmartPlan {
 /// 两阶段管道中聪明层的纯决策逻辑：禁用 / 配置无效 / 缺少 Key 时静默降级本地摘要。
 pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
     if !loaded.config.llm.enabled {
-        return SmartPlan::Skipped("未开启 AI 建议，当前显示本地大数据推荐。".to_string());
+        return SmartPlan::Skipped("未开启 AI 建议，当前显示本地胜率推荐。".to_string());
     }
     let resolved = match loaded.config.llm.resolve() {
         Ok(resolved) => resolved,
@@ -91,7 +93,7 @@ pub fn plan_smart_layer(loaded: &LoadedConfig) -> SmartPlan {
         && resolved.profile.api_key.trim().is_empty()
     {
         return SmartPlan::Skipped(format!(
-            "未配置 API Key（profile={}），当前显示本地大数据推荐。",
+            "未配置 API Key（profile={}），当前显示本地胜率推荐。",
             resolved.name
         ));
     }
@@ -108,7 +110,6 @@ pub struct FastHeroView {
     pub name: String,
     pub title: String,
     pub win_rate: f64,
-    pub core_builds: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +145,50 @@ pub struct SmartLayerPayload {
     pub protocol: Option<String>,
     pub elapsed_ms: u64,
     pub advice: Option<AdviceResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ItemHudCoreRow {
+    pub rank: usize,
+    pub items: Vec<String>,
+    pub win_rate: f64,
+    pub games: Option<u64>,
+    pub pick_rate: Option<f64>,
+    pub low_sample: bool,
+    pub low_share: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ItemHudTopItem {
+    pub rank: usize,
+    pub item_id: String,
+    pub name: String,
+    pub win_rate: f64,
+    pub games: Option<u64>,
+    pub pick_rate: Option<f64>,
+    pub low_sample: bool,
+    pub low_share: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ItemHudPayload {
+    pub hero_name: String,
+    pub source: ItemDataSource,
+    pub source_label: String,
+    pub band_label: String,
+    pub data_date: String,
+    pub mode: ItemHudMode,
+    pub tag: String,
+    pub syncing: bool,
+    pub cores: Vec<ItemHudCoreRow>,
+    pub top10: Vec<ItemHudTopItem>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ItemComparisonView {
+    pub hero_name: Option<String>,
+    pub aramhex: Option<ItemHudPayload>,
+    pub tencent: Option<ItemHudPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]

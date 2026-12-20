@@ -121,7 +121,7 @@ fn recognize_slot_crop_with_bundle(
     }
     let first_len = first.text.trim().chars().count();
     let try_invert = (first_len >= 2 && first.confidence >= 0.5)
-        || (first_len < 2 && median_luma(crop) >= INVERT_RETRY_MIN_MEDIAN_LUMA);
+        || (first_score.is_none() && median_luma(crop) >= INVERT_RETRY_MIN_MEDIAN_LUMA);
     if !try_invert {
         return Ok(first);
     }
@@ -692,10 +692,12 @@ mod tests {
                 hero_count: 0,
                 augment_count: augments.len(),
                 described_augment_count: 0,
+                item_ranking_version: hexhelper_core::ITEM_RANKING_VERSION,
             },
             heroes: BTreeMap::new(),
             items: BTreeMap::new(),
             item_icons: BTreeMap::new(),
+            hero_top_items: BTreeMap::new(),
             augments,
             hero_augments: BTreeMap::new(),
             top_hero_augments: BTreeMap::new(),
@@ -919,6 +921,16 @@ mod tests {
         let line = recognize_slot_crop_with_bundle(&exact_engine, &dark, &bundle).unwrap();
         assert_eq!(exact_engine.call_count(), 1, "强命中时不应多做一次反色推理");
         assert_eq!(line.text, "珠光护手");
+    }
+
+    #[test]
+    fn bright_crop_retries_inversion_when_low_confidence_result_is_unmatched() {
+        let bundle = test_bundle();
+        let bright = RgbaImage::from_pixel(120, 40, image::Rgba([232, 236, 242, 255]));
+        let engine = CountingEngine::new(&[("广生机进发", 0.45), ("生机进发", 1.0)]);
+        let line = recognize_slot_crop_with_bundle(&engine, &bright, &bundle).unwrap();
+        assert_eq!(engine.call_count(), 2);
+        assert_eq!(line.text, "生机进发");
     }
 
     #[test]

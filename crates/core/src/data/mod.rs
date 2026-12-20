@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod tencent;
+
 pub const DEFAULT_REPO_BASE: &str = "https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main";
 pub const FALLBACK_REPO_BASE: &str = "https://raw.githubusercontent.com/czgreat/aramhex-data/main";
 pub const DEFAULT_CDRAGON_BASE: &str = "https://raw.communitydragon.org/latest";
@@ -69,6 +71,26 @@ pub struct BundleMeta {
     pub hero_count: usize,
     pub augment_count: usize,
     pub described_augment_count: usize,
+    #[serde(default)]
+    pub item_ranking_version: u32,
+}
+
+pub const ITEM_RANKING_VERSION: u32 = 1;
+pub const ITEM_LOW_SAMPLE_GAMES: u64 = 3000;
+const ARAMHEX_CORE_TOP_N: usize = 3;
+const HERO_TOP_ITEMS_N: usize = 10;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HeroItemStat {
+    pub item_id: String,
+    #[serde(default)]
+    pub games: u64,
+    #[serde(default)]
+    pub wins: u64,
+    #[serde(default)]
+    pub win_rate: f64,
+    #[serde(default)]
+    pub low_sample: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -142,6 +164,8 @@ pub struct KnowledgeBundle {
     pub items: BTreeMap<String, String>,
     #[serde(default)]
     pub item_icons: BTreeMap<String, String>,
+    #[serde(default)]
+    pub hero_top_items: BTreeMap<String, Vec<HeroItemStat>>,
     pub augments: BTreeMap<String, AugmentInfo>,
     pub hero_augments: BTreeMap<String, BTreeMap<String, AugmentStat>>,
     pub top_hero_augments: BTreeMap<String, BTreeMap<String, AugmentStat>>,
@@ -172,6 +196,18 @@ struct RawHero {
     pick_rate: f64,
     #[serde(default)]
     rank: u32,
+    #[serde(default)]
+    low_sample: bool,
+}
+
+#[derive(Deserialize)]
+struct RawItemStat {
+    #[serde(default)]
+    games: u64,
+    #[serde(default)]
+    wins: u64,
+    #[serde(default)]
+    win_rate: f64,
     #[serde(default)]
     low_sample: bool,
 }
@@ -323,12 +359,14 @@ pub async fn fetch_bundle(source: &SyncSource) -> Result<KnowledgeBundle, DataEr
     let hero_augments_url = format!("{data_base}/hero_augments.json");
     let augments_url = format!("{data_base}/augments.json");
     let core_builds_url = format!("{data_base}/core_builds.json");
+    let hero_items_url = format!("{data_base}/hero_items.json");
 
-    let (heroes_text, hero_augments_text, augments_text, core_builds_text) = tokio::try_join!(
+    let (heroes_text, hero_augments_text, augments_text, core_builds_text, hero_items_text) = tokio::try_join!(
         fetch_text(&client, &heroes_url),
         fetch_text(&client, &hero_augments_url),
         fetch_text(&client, &augments_url),
         fetch_text(&client, &core_builds_url),
+        fetch_text(&client, &hero_items_url),
     )?;
 
     let top_url = format!("{data_base}/bands/top/hero_augments.json");
@@ -366,6 +404,7 @@ pub async fn fetch_bundle(source: &SyncSource) -> Result<KnowledgeBundle, DataEr
         &hero_augments_text,
         &augments_text,
         &core_builds_text,
+        &hero_items_text,
         &top_text,
         &cherry_text,
         &stringtable_text,
@@ -382,6 +421,7 @@ fn build_bundle(
     hero_augments_text: &str,
     augments_text: &str,
     core_builds_text: &str,
+    hero_items_text: &str,
     top_text: &str,
     cherry_text: &str,
     stringtable_text: &str,
@@ -399,6 +439,8 @@ fn build_bundle(
         parse_json(top_text, "bands/top/hero_augments.json")?;
     let core_builds: BTreeMap<String, Vec<CoreBuild>> =
         parse_json(core_builds_text, "core_builds.json")?;
+    let raw_hero_items: BTreeMap<String, BTreeMap<String, RawItemStat>> =
+        parse_json(hero_items_text, "hero_items.json")?;
     let cherry: Vec<CdragonAugment> = parse_json(cherry_text, "cherry-augments.json")?;
     let stringtable: StringTableFile = parse_json(stringtable_text, "lol.stringtable.json")?;
     let raw_items: Vec<CdragonItem> = parse_json(items_text, "items.json")?;
@@ -433,6 +475,8 @@ fn build_bundle(
         }
     }
 
+    let hero_top_items = build_hero_top_items(raw_hero_items, &items);
+
     let description_index = DescriptionIndex::new(
         &cherry,
         &stringtable.entries,
@@ -443,7 +487,11 @@ fn build_bundle(
     let heroes = raw_heroes
         .into_iter()
         .map(|(id, raw)| {
-            let builds = core_builds.get(&id).cloned().unwrap_or_default();
+            let builds = core_builds
+                .get(&id)
+                .cloned()
+                .map(rank_aramhex_core_builds)
+                .unwrap_or_default();
             let hero = HeroInfo {
                 id: id.clone(),
                 name: raw.name,
@@ -509,6 +557,7 @@ fn build_bundle(
         hero_count: heroes.len(),
         augment_count: augments.len(),
         described_augment_count: described,
+        item_ranking_version: ITEM_RANKING_VERSION,
     };
 
     Ok(KnowledgeBundle {
@@ -516,10 +565,118 @@ fn build_bundle(
         heroes,
         items,
         item_icons,
+        hero_top_items,
         augments,
         hero_augments,
         top_hero_augments,
     })
+}
+
+fn canonical_item_set_key(items: &[String]) -> String {
+    let mut sorted: Vec<&str> = items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.join("&")
+}
+
+fn core_build_win_rate(build: &CoreBuild) -> f64 {
+    if build.win > 0.0 {
+        build.win
+    } else if build.games > 0 {
+        build.wins as f64 / build.games as f64
+    } else {
+        0.0
+    }
+}
+
+/// aramhex 核心路线规范化：无序套装去重（保留胜率高者）→ 过滤空 items →
+/// 按胜率降序、局数降序、套装 key 升序 → 截断至数据源上限 3 条。
+pub fn rank_aramhex_core_builds(builds: Vec<CoreBuild>) -> Vec<CoreBuild> {
+    let mut deduped: Vec<(String, CoreBuild, f64)> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    for mut build in builds {
+        build.items.retain(|item| !item.trim().is_empty());
+        if build.items.is_empty() {
+            continue;
+        }
+        let key = canonical_item_set_key(&build.items);
+        let win_rate = core_build_win_rate(&build);
+        if let Some(&index) = index_by_key.get(&key) {
+            let existing = &mut deduped[index];
+            let rate_cmp = win_rate.total_cmp(&existing.2);
+            if rate_cmp.is_gt() || (rate_cmp.is_eq() && build.games > existing.1.games) {
+                existing.1 = build;
+                existing.2 = win_rate;
+            }
+        } else {
+            index_by_key.insert(key.clone(), deduped.len());
+            deduped.push((key, build, win_rate));
+        }
+    }
+    deduped.sort_by(|(left_key, left, left_rate), (right_key, right, right_rate)| {
+        right_rate
+            .total_cmp(left_rate)
+            .then_with(|| right.games.cmp(&left.games))
+            .then_with(|| left_key.cmp(right_key))
+    });
+    deduped.truncate(ARAMHEX_CORE_TOP_N);
+    deduped.into_iter().map(|(_, build, _)| build).collect()
+}
+
+fn build_hero_top_items(
+    raw_hero_items: BTreeMap<String, BTreeMap<String, RawItemStat>>,
+    items: &BTreeMap<String, String>,
+) -> BTreeMap<String, Vec<HeroItemStat>> {
+    raw_hero_items
+        .into_iter()
+        .filter_map(|(hero_id, stats)| {
+            let mut main_pool = Vec::new();
+            let mut low_pool = Vec::new();
+            for (item_id, stat) in stats {
+                if stat.games == 0 || !items.contains_key(&item_id) {
+                    continue;
+                }
+                let low_sample = stat.low_sample || stat.games < ITEM_LOW_SAMPLE_GAMES;
+                let row = HeroItemStat {
+                    item_id,
+                    games: stat.games,
+                    wins: stat.wins,
+                    win_rate: stat.win_rate,
+                    low_sample,
+                };
+                if low_sample {
+                    low_pool.push(row);
+                } else {
+                    main_pool.push(row);
+                }
+            }
+            main_pool.sort_by(|left, right| {
+                right
+                    .win_rate
+                    .total_cmp(&left.win_rate)
+                    .then_with(|| right.games.cmp(&left.games))
+                    .then_with(|| left.item_id.cmp(&right.item_id))
+            });
+            main_pool.truncate(HERO_TOP_ITEMS_N);
+            if main_pool.len() < HERO_TOP_ITEMS_N {
+                low_pool.sort_by(|left, right| {
+                    let left_wilson = crate::ranker::wilson_95(left.wins, left.games);
+                    let right_wilson = crate::ranker::wilson_95(right.wins, right.games);
+                    right_wilson
+                        .total_cmp(&left_wilson)
+                        .then_with(|| right.games.cmp(&left.games))
+                        .then_with(|| left.item_id.cmp(&right.item_id))
+                });
+                let remaining = HERO_TOP_ITEMS_N - main_pool.len();
+                main_pool.extend(low_pool.into_iter().take(remaining));
+            }
+            (!main_pool.is_empty()).then_some((hero_id, main_pool))
+        })
+        .collect()
 }
 
 async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, DataError> {
@@ -555,8 +712,17 @@ fn parse_json<T: serde::de::DeserializeOwned>(
 }
 
 fn write_bundle_atomic(bundle: &KnowledgeBundle, output_path: &Path) -> Result<(), DataError> {
-    let json = serde_json::to_vec_pretty(bundle).map_err(|source| DataError::Json {
-        context: "knowledge_bundle.json".to_string(),
+    write_json_atomic(bundle, output_path, "knowledge_bundle.json", "knowledge_bundle.json")
+}
+
+fn write_json_atomic<T: Serialize>(
+    value: &T,
+    output_path: &Path,
+    default_file_name: &str,
+    context: &str,
+) -> Result<(), DataError> {
+    let json = serde_json::to_vec_pretty(value).map_err(|source| DataError::Json {
+        context: context.to_string(),
         source,
     })?;
     if let Some(parent) = output_path.parent() {
@@ -570,7 +736,7 @@ fn write_bundle_atomic(bundle: &KnowledgeBundle, output_path: &Path) -> Result<(
         output_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("knowledge_bundle.json")
+            .unwrap_or(default_file_name)
     );
     let tmp_path = output_path.with_file_name(tmp_name);
     std::fs::write(&tmp_path, &json).map_err(|source| DataError::Io {
@@ -1265,7 +1431,22 @@ mod tests {
                 r#"{"99":{"1388":{"games":40,"wins":24,"win_rate":0.6,"low_sample":false}}}"#,
             ),
             "/repo/patches/16.24/normal/core_builds.json" => MockResponse::json(
-                r#"{"99":[{"games":100,"wins":60,"items":["6655","3089"],"ordered":true,"pick":0.5,"win":0.6}]}"#,
+                r#"{"99":[
+                    {"games":1000,"wins":550,"items":["6655","3089"],"ordered":true,"pick":0.5,"win":0.55},
+                    {"games":800,"wins":480,"items":["3089","6655"],"ordered":true,"pick":0.4,"win":0.60},
+                    {"games":1200,"wins":576,"items":["6655","3116"],"ordered":true,"pick":0.3,"win":0.48},
+                    {"games":500,"wins":290,"items":["3089","3116"],"ordered":true,"pick":0.2,"win":0.58},
+                    {"games":900,"wins":432,"items":[""],"ordered":true,"pick":0.1,"win":0.9}
+                ]}"#,
+            ),
+            "/repo/patches/16.24/normal/hero_items.json" => MockResponse::json(
+                r#"{"99":{
+                    "6655":{"games":8000,"wins":4400,"win_rate":0.55,"low_sample":false},
+                    "3089":{"games":5000,"wins":3100,"win_rate":0.62,"low_sample":false},
+                    "3116":{"games":1000,"wins":900,"win_rate":0.60,"low_sample":false},
+                    "9999":{"games":4000,"wins":2400,"win_rate":0.60,"low_sample":false},
+                    "3031":{"games":0,"wins":0,"win_rate":0.0,"low_sample":false}
+                }}"#,
             ),
             "/cdragon/plugins/rcp-be-lol-game-data/global/zh_cn/v1/cherry-augments.json" => {
                 MockResponse::json(
@@ -1274,7 +1455,7 @@ mod tests {
             }
             "/cdragon/plugins/rcp-be-lol-game-data/global/zh_cn/v1/items.json" => {
                 MockResponse::json(
-                    r#"[{"id":6655,"name":"卢登的回声"},{"id":3089,"name":"灭世者的死亡之帽"}]"#,
+                    r#"[{"id":6655,"name":"卢登的回声"},{"id":3089,"name":"灭世者的死亡之帽"},{"id":3116,"name":"虚空之杖"}]"#,
                 )
             }
             "/cdragon/game/maps/modespecificdata/kiwi.bin.json" => MockResponse::json(
@@ -1313,11 +1494,18 @@ mod tests {
         assert_eq!(bundle.meta.hero_count, 1);
         assert_eq!(bundle.meta.augment_count, 1);
         assert_eq!(bundle.meta.described_augment_count, 1);
+        assert_eq!(bundle.meta.item_ranking_version, ITEM_RANKING_VERSION);
 
         let hero = bundle.heroes.get("99").expect("hero");
         assert_eq!(hero.name, "拉克丝");
-        assert_eq!(hero.core_builds.len(), 1);
-        assert_eq!(hero.core_builds[0].items, vec!["6655", "3089"]);
+        // 同套无序去重保留胜率高者及其购买顺序，按胜率降序取 3 条并过滤空 items
+        assert_eq!(hero.core_builds.len(), 3);
+        assert_eq!(hero.core_builds[0].items, vec!["3089", "6655"]);
+        assert_eq!(hero.core_builds[1].items, vec!["3089", "3116"]);
+        assert_eq!(hero.core_builds[2].items, vec!["6655", "3116"]);
+        assert!((hero.core_builds[0].win - 0.60).abs() < 1e-9);
+        assert!((hero.core_builds[1].win - 0.58).abs() < 1e-9);
+        assert!((hero.core_builds[2].win - 0.48).abs() < 1e-9);
 
         assert_eq!(
             bundle.items.get("6655").map(String::as_str),
@@ -1327,6 +1515,17 @@ mod tests {
             bundle.items.get("3089").map(String::as_str),
             Some("灭世者的死亡之帽")
         );
+        let top_items = bundle.hero_top_items.get("99").expect("hero top items");
+        // 主池按胜率降序；低样本高胜率只用于补位且保留 low_sample=true
+        assert_eq!(top_items.len(), 3);
+        assert_eq!(top_items[0].item_id, "3089");
+        assert_eq!(top_items[1].item_id, "6655");
+        assert_eq!(top_items[2].item_id, "3116");
+        assert!(!top_items[0].low_sample);
+        assert!(!top_items[1].low_sample);
+        assert!(top_items[2].low_sample);
+        assert!(!top_items.iter().any(|stat| stat.item_id == "9999"));
+        assert!(!bundle.hero_top_items.contains_key("missing-hero"));
 
         let augment = bundle.augments.get("1388").expect("augment");
         assert_eq!(augment.name, "无限循环往复");
@@ -1376,6 +1575,118 @@ mod tests {
         let preserved = std::fs::read_to_string(&output).unwrap();
         assert_eq!(preserved, "old-cache-content");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn core_build(items: &[&str], games: u64, wins: u64, win: f64) -> CoreBuild {
+        CoreBuild {
+            items: items.iter().map(|item| item.to_string()).collect(),
+            ordered: true,
+            games,
+            wins,
+            win,
+            pick: 0.0,
+        }
+    }
+
+    #[test]
+    fn legacy_bundle_meta_defaults_item_ranking_version_to_zero() {
+        let meta: BundleMeta = serde_json::from_str(
+            r#"{"patch":"16.24","seq":1,"snapshot_at":null,"source_path":"x","hero_count":1,"augment_count":1,"described_augment_count":0}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.item_ranking_version, 0);
+    }
+
+    #[test]
+    fn rank_aramhex_core_builds_dedupes_sorts_and_limits() {
+        assert_eq!(ITEM_LOW_SAMPLE_GAMES, 3000);
+        let ranked = rank_aramhex_core_builds(vec![
+            core_build(&["3084", "2502"], 1000, 500, 0.50),
+            core_build(&["2502", "3084"], 1200, 660, 0.55),
+            core_build(&["3065", ""], 900, 800, 0.0),
+            core_build(&["3116"], 800, 360, 0.45),
+            core_build(&["3089"], 700, 280, 0.40),
+            core_build(&[], 1000, 999, 0.99),
+        ]);
+        assert_eq!(ranked.len(), ARAMHEX_CORE_TOP_N);
+        // win=0 时回退 wins/games≈0.889，保留原 win 字段
+        assert_eq!(ranked[0].items, vec!["3065"]);
+        assert_eq!(ranked[0].win, 0.0);
+        // 同套无序去重保留胜率高者的购买顺序
+        assert_eq!(ranked[1].items, vec!["2502", "3084"]);
+        assert!((ranked[1].win - 0.55).abs() < 1e-9);
+        assert_eq!(ranked[2].items, vec!["3116"]);
+        assert!(!ranked.iter().any(|build| build.items == vec!["3089"]));
+    }
+
+    #[test]
+    fn rank_aramhex_core_builds_breaks_ties_by_games_then_set_key() {
+        let ranked = rank_aramhex_core_builds(vec![
+            core_build(&["3121"], 200, 100, 0.50),
+            core_build(&["2530"], 200, 100, 0.50),
+            core_build(&["3097"], 100, 50, 0.50),
+        ]);
+        let items: Vec<Vec<String>> = ranked.into_iter().map(|build| build.items).collect();
+        assert_eq!(items, vec![vec!["2530"], vec!["3121"], vec!["3097"]]);
+    }
+
+    fn raw_item_stat(games: u64, wins: u64, win_rate: f64, low_sample: bool) -> RawItemStat {
+        RawItemStat {
+            games,
+            wins,
+            win_rate,
+            low_sample,
+        }
+    }
+
+    #[test]
+    fn hero_top_items_uses_main_pool_then_wilson_low_sample_fill() {
+        let items: BTreeMap<String, String> = ["1", "2", "3", "4", "5"]
+            .into_iter()
+            .map(|id| (id.to_string(), format!("item{id}")))
+            .collect();
+        let mut stats = BTreeMap::new();
+        stats.insert("1".to_string(), raw_item_stat(5000, 3000, 0.60, false));
+        stats.insert("2".to_string(), raw_item_stat(8000, 4400, 0.55, false));
+        stats.insert("3".to_string(), raw_item_stat(1000, 900, 0.90, false));
+        stats.insert("4".to_string(), raw_item_stat(6000, 3600, 0.60, true));
+        stats.insert("5".to_string(), raw_item_stat(0, 0, 0.0, false));
+        let mut raw = BTreeMap::new();
+        raw.insert("99".to_string(), stats);
+
+        let top = build_hero_top_items(raw, &items).remove("99").unwrap();
+        let ids: Vec<&str> = top.iter().map(|row| row.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4"]);
+        let flags: Vec<bool> = top.iter().map(|row| row.low_sample).collect();
+        assert_eq!(flags, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn hero_top_items_caps_main_pool_at_ten_and_skips_low_sample() {
+        let mut items = BTreeMap::new();
+        let mut stats = BTreeMap::new();
+        for index in 0..12u64 {
+            let id = format!("{:03}", index + 1);
+            items.insert(id.clone(), format!("item{id}"));
+            stats.insert(
+                id,
+                raw_item_stat(4000 + index, 2000, 0.40 + index as f64 * 0.01, false),
+            );
+        }
+        items.insert("999".to_string(), "低样本".to_string());
+        stats.insert(
+            "999".to_string(),
+            raw_item_stat(1000, 900, 0.90, false),
+        );
+        let mut raw = BTreeMap::new();
+        raw.insert("99".to_string(), stats);
+
+        let top = build_hero_top_items(raw, &items).remove("99").unwrap();
+        assert_eq!(top.len(), HERO_TOP_ITEMS_N);
+        assert_eq!(top[0].item_id, "012");
+        assert_eq!(top[9].item_id, "003");
+        assert!(top.iter().all(|row| !row.low_sample));
+        assert!(!top.iter().any(|row| row.item_id == "999"));
     }
 
     fn unique_nanos() -> u128 {

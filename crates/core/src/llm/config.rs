@@ -15,36 +15,20 @@ fn default_max_tokens() -> u32 {
     2048
 }
 
-fn default_hotkey_analyze() -> String {
-    "Ctrl+F5".to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemDataSource {
+    #[default]
+    Aramhex,
+    Tencent,
 }
 
-fn default_hotkey_click_through() -> String {
-    "F9".to_string()
-}
-
-fn default_hotkey_visibility() -> String {
-    "F10".to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HotkeyConfig {
-    #[serde(default = "default_hotkey_analyze")]
-    pub trigger_analyze: String,
-    #[serde(default = "default_hotkey_click_through")]
-    pub toggle_click_through: String,
-    #[serde(default = "default_hotkey_visibility")]
-    pub toggle_visibility: String,
-}
-
-impl Default for HotkeyConfig {
-    fn default() -> Self {
-        Self {
-            trigger_analyze: default_hotkey_analyze(),
-            toggle_click_through: default_hotkey_click_through(),
-            toggle_visibility: default_hotkey_visibility(),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemHudMode {
+    #[default]
+    Full,
+    Compact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +85,15 @@ impl Protocol {
 pub struct AppConfig {
     pub llm: LlmConfig,
     #[serde(default)]
-    pub hotkeys: HotkeyConfig,
+    pub item_source: ItemDataSource,
+    #[serde(default)]
+    pub item_hud_mode: ItemHudMode,
+    #[serde(default = "default_true")]
+    pub item_hud_enabled: bool,
+    #[serde(default)]
+    pub item_hud_always_show: bool,
+    #[serde(default = "default_true")]
+    pub card_hud_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_detect: bool,
 }
@@ -315,6 +307,98 @@ mod tests {
         let config = AppConfig::from_str(text).unwrap();
         let resolved = config.llm.resolve().unwrap();
         assert_eq!(resolved.timeout_ms, 900);
+    }
+
+    #[test]
+    fn legacy_hotkeys_field_is_ignored() {
+        let legacy = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "default",
+                "profiles": {}
+            },
+            "hotkeys": {
+                "trigger_analyze": "Ctrl+F5",
+                "toggle_item_hud": "F9",
+                "toggle_visibility": "F10"
+            }
+        }"#;
+        let config = AppConfig::from_str(legacy).unwrap();
+        assert_eq!(config.item_source, ItemDataSource::Aramhex);
+        assert_eq!(config.item_hud_mode, ItemHudMode::Full);
+        assert!(config.item_hud_enabled);
+        assert!(!config.item_hud_always_show);
+        assert!(config.card_hud_enabled);
+        assert!(config.auto_detect);
+    }
+
+    #[test]
+    fn missing_settings_fields_use_defaults() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "default",
+                "profiles": {}
+            }
+        }"#;
+        let config = AppConfig::from_str(text).unwrap();
+        assert_eq!(config.item_source, ItemDataSource::Aramhex);
+        assert_eq!(config.item_hud_mode, ItemHudMode::Full);
+        assert!(config.item_hud_enabled);
+        assert!(!config.item_hud_always_show);
+        assert!(config.card_hud_enabled);
+        assert!(config.auto_detect);
+    }
+
+    #[test]
+    fn settings_fields_serialize_and_deserialize() {
+        let text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "default",
+                "profiles": {}
+            },
+            "item_source": "tencent",
+            "item_hud_mode": "compact",
+            "item_hud_enabled": false,
+            "item_hud_always_show": true,
+            "card_hud_enabled": false,
+            "auto_detect": false
+        }"#;
+        let config = AppConfig::from_str(text).unwrap();
+        assert_eq!(config.item_source, ItemDataSource::Tencent);
+        assert_eq!(config.item_hud_mode, ItemHudMode::Compact);
+        assert!(!config.item_hud_enabled);
+        assert!(config.item_hud_always_show);
+        assert!(!config.card_hud_enabled);
+        assert!(!config.auto_detect);
+
+        let value = serde_json::to_value(&config).unwrap();
+        assert_eq!(value["item_source"].as_str(), Some("tencent"));
+        assert_eq!(value["item_hud_mode"].as_str(), Some("compact"));
+        assert_eq!(value["item_hud_enabled"].as_bool(), Some(false));
+        assert_eq!(value["item_hud_always_show"].as_bool(), Some(true));
+        assert_eq!(value["card_hud_enabled"].as_bool(), Some(false));
+        assert_eq!(value["auto_detect"].as_bool(), Some(false));
+
+        let reparsed: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(reparsed.item_source, ItemDataSource::Tencent);
+        assert_eq!(reparsed.item_hud_mode, ItemHudMode::Compact);
+
+        let default_text = r#"{
+            "llm": {
+                "enabled": true,
+                "active_profile": "default",
+                "profiles": {}
+            }
+        }"#;
+        let defaults = AppConfig::from_str(default_text).unwrap();
+        let default_value = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(default_value["item_source"].as_str(), Some("aramhex"));
+        assert_eq!(default_value["item_hud_mode"].as_str(), Some("full"));
+        let default_reparsed: AppConfig = serde_json::from_value(default_value).unwrap();
+        assert_eq!(default_reparsed.item_source, ItemDataSource::Aramhex);
+        assert_eq!(default_reparsed.item_hud_mode, ItemHudMode::Full);
     }
 
     #[test]

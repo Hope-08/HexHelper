@@ -277,9 +277,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(config_dir.join(CONFIG_EXAMPLE_FILE)).unwrap(), example_text);
         let reloaded = load_config(&config_dir).unwrap();
         assert_eq!(reloaded.config.llm.active_profile, "local");
-        assert_eq!(reloaded.config.hotkeys.trigger_analyze, "Ctrl+F5");
-        assert_eq!(reloaded.config.hotkeys.toggle_click_through, "F9");
-        assert_eq!(reloaded.config.hotkeys.toggle_visibility, "F10");
 
         let _ = std::fs::remove_dir_all(&config_dir);
     }

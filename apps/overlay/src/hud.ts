@@ -81,53 +81,54 @@ function resolveHeroCandidateId(
   return fast.ranked[0]?.augment_id ?? null;
 }
 
-function buildSummaryHtml(
-  fast: FastLayerPayload,
-  smart: SmartLayerPayload | null,
-  smartPending: boolean,
-): string {
-  if (smart?.status === "ok" && smart.advice) {
-    const advice = smart.advice;
-    const badge = advice.should_reroll
-      ? `<span class="sum-pill is-reroll">建议刷新 · ${esc(advice.pick)}</span>`
-      : `<span class="sum-pill">AI 首推 · ${esc(advice.pick)}</span>`;
+function usableText(value: string | null | undefined): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed || trimmed === "—" || trimmed === "-" || trimmed === "无") {
+    return "";
+  }
+  return trimmed;
+}
 
-    const segs = [
-      advice.counter_note && advice.counter_note !== "—"
-        ? `<span class="sum-k">阵容</span><span class="sum-v">${esc(advice.counter_note)}</span>`
-        : "",
-      advice.synergy && !advice.synergy.startsWith("无明显") && advice.synergy !== "—"
-        ? `<span class="sum-k">联动</span><span class="sum-v">${esc(advice.synergy)}</span>`
-        : "",
-      advice.build_shift && advice.build_shift !== "—"
-        ? `<span class="sum-k">出装</span><span class="sum-v">${esc(advice.build_shift)}</span>`
-        : "",
-    ].filter(Boolean);
+/** 将胜率映射到进度条宽度（40% 起、54% 封顶），只用于视觉对比，不改变胜率数值。 */
+function meterWidth(wilson: number): number {
+  if (!Number.isFinite(wilson)) return 0;
+  return Math.max(0, Math.min(100, ((wilson - 0.4) / 0.14) * 100));
+}
 
-    const body =
-      segs.join('<span class="sum-dot">·</span>') ||
-      `<span class="sum-v">${esc(advice.pick)}综合表现最好</span>`;
+function buildBriefHtml(fast: FastLayerPayload, smart: SmartLayerPayload | null): string {
+  const advice = smart?.status === "ok" ? smart.advice : null;
+  const fallback = fast.local_summary;
+  const fallbackHeadline = usableText(fallback?.headline);
+  const fallbackDetail = usableText(fallback?.detail);
 
-    return `${badge}<div class="sum-line">${body}</div>`;
+  let counterText = advice ? usableText(advice.counter_note) : "";
+  if (!counterText) counterText = fallbackHeadline || "等待阵容分析";
+
+  let synergyText = "";
+  if (advice) {
+    const rawSynergy = usableText(advice.synergy);
+    if (rawSynergy && !rawSynergy.startsWith("无明显")) synergyText = rawSynergy;
+  }
+  if (!synergyText) {
+    if (fallbackDetail) {
+      synergyText = fallbackDetail;
+    } else {
+      synergyText = fallback?.should_reroll
+        ? "候选胜率偏低，建议刷新换一批"
+        : "按大数据胜率自动排序";
+    }
   }
 
-  const fallback = fast.local_summary;
-  const pickName = fallback?.pick ?? fast.ranked[0]?.augment_name ?? "";
-  const badge = fallback?.should_reroll
-    ? `<span class="sum-pill is-reroll">建议刷新</span>`
-    : `<span class="sum-pill is-local">大数据推荐${pickName ? ` · ${esc(pickName)}` : ""}</span>`;
-  const text = fallback
-    ? `<span class="sum-v">${esc(fallback.headline)}</span>${
-        fallback.detail
-          ? `<span class="sum-dot">·</span><span class="sum-v dim">${esc(fallback.detail)}</span>`
-          : ""
-      }`
-    : `<span class="sum-v">已按大数据胜率排序</span>`;
-  const pending = smartPending
-    ? `<span class="sum-pending"><span class="pulse-dot"></span>AI 分析中</span>`
-    : "";
-
-  return `${badge}<div class="sum-line">${text}</div>${pending}`;
+  return `
+    <section class="hex-brief__section">
+      <span class="hex-brief__label hex-brief__label--brass">阵容</span>
+      <span class="hex-brief__text">${esc(counterText)}</span>
+    </section>
+    <section class="hex-brief__section">
+      <span class="hex-brief__label hex-brief__label--hex">联动</span>
+      <span class="hex-brief__text">${esc(synergyText)}</span>
+    </section>
+  `;
 }
 
 export async function mountHudWindow(root: HTMLElement): Promise<void> {
@@ -142,33 +143,52 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   root.innerHTML = `
     <div class="hud-stage-scaler" id="hud-scaler">
-      <div class="holo-shell" id="holo-shell">
-        <svg class="chassis-chrome" viewBox="0 0 1080 114" preserveAspectRatio="none" aria-hidden="true">
-          <path d="M 11 1 L 1070 1 L 1079 10 L 1079 104 L 1070 113 L 10 113 L 1 104 L 1 11 Z"
-                fill="none" stroke="rgba(226,232,240,0.14)" stroke-width="1"/>
-          <path d="M 1 38 L 1 11 L 11 1 L 124 1"
-                fill="none" stroke="rgba(241,245,249,0.54)" stroke-width="1.5"/>
-        </svg>
-        <div class="holo-grid" id="holo-grid"></div>
-        <div class="holo-divider" id="holo-divider" aria-hidden="true">
-          <span class="div-glow" id="div-glow"></span>
-          <span class="div-line"></span>
+      <div class="hex-shell hex-frame" id="hex-shell">
+        <div class="hex-panel">
+          <svg class="hex-inner-frame" id="hex-inner-frame" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div class="hex-slots" id="hex-slots"></div>
+          <footer class="hex-brief" id="hud-summary"></footer>
         </div>
-        <footer class="hud-summary" id="hud-summary"></footer>
       </div>
     </div>
   `;
 
   const scalerEl = root.querySelector<HTMLDivElement>("#hud-scaler")!;
-  const shellEl = root.querySelector<HTMLDivElement>("#holo-shell")!;
-  const chassisEl = root.querySelector<SVGSVGElement>(".chassis-chrome")!;
-  const gridEl = root.querySelector<HTMLDivElement>("#holo-grid")!;
-  const divGlowEl = root.querySelector<HTMLSpanElement>("#div-glow")!;
+  const shellEl = root.querySelector<HTMLDivElement>("#hex-shell")!;
+  const innerFrameEl = root.querySelector<SVGSVGElement>("#hex-inner-frame")!;
+  const slotsEl = root.querySelector<HTMLDivElement>("#hex-slots")!;
   const summaryEl = root.querySelector<HTMLElement>("#hud-summary")!;
 
   const HUD_BASE_WIDTH = 1080;
-  const HUD_BASE_HEIGHT = 114;
-  let chassisWidth = HUD_BASE_WIDTH;
+  const HUD_BASE_HEIGHT = 148;
+  const HUD_MIN_HEIGHT = 114;
+  let frameWidth = HUD_BASE_WIDTH;
+  let frameHeight = HUD_MIN_HEIGHT;
+
+  function updateInnerFrame(width: number, height: number): void {
+    const w = Math.max(1, width - 2);
+    const h = Math.max(1, height - 2);
+    const m = 3;
+    const corner = 7;
+    const arm = 24;
+    innerFrameEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    innerFrameEl.innerHTML = `
+      <path d="M ${m + arm} ${m} H ${m + corner} L ${m} ${m + corner} V ${m + arm}
+               M ${w - m - arm} ${m} H ${w - m - corner} L ${w - m} ${m + corner} V ${m + arm}
+               M ${m} ${h - m - arm} V ${h - m - corner} L ${m + corner} ${h - m} H ${m + arm}
+               M ${w - m} ${h - m - arm} V ${h - m - corner} L ${w - m - corner} ${h - m} H ${w - m - arm}"
+            fill="none" stroke="currentColor" stroke-width="1" vector-effect="non-scaling-stroke"/>
+    `;
+  }
+
+  function syncFrameSize(): void {
+    const height = Math.max(HUD_MIN_HEIGHT, Math.round(shellEl.offsetHeight));
+    if (height !== frameHeight) {
+      frameHeight = height;
+      updateInnerFrame(frameWidth, frameHeight);
+    }
+  }
+
   function fitViewport(): void {
     const scale = Math.min(
       window.innerWidth / HUD_BASE_WIDTH,
@@ -179,21 +199,17 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
     const canvasWidth = Math.max(HUD_BASE_WIDTH, window.innerWidth / scale);
     scalerEl.style.width = `${canvasWidth}px`;
     shellEl.style.width = `${canvasWidth}px`;
-    // 画板宽度按整像素比较，避免 resize 的微小浮点抖动反复重建 chassis SVG。
     const roundedWidth = Math.round(canvasWidth);
-    if (roundedWidth !== chassisWidth) {
-      chassisWidth = roundedWidth;
-      chassisEl.setAttribute("viewBox", `0 0 ${roundedWidth} 114`);
-      chassisEl.innerHTML = `
-        <path d="M 11 1 L ${roundedWidth - 10} 1 L ${roundedWidth - 1} 10 L ${roundedWidth - 1} 104 L ${roundedWidth - 10} 113 L 10 113 L 1 104 L 1 11 Z"
-              fill="none" stroke="rgba(226,232,240,0.14)" stroke-width="1"/>
-        <path d="M 1 38 L 1 11 L 11 1 L 124 1"
-              fill="none" stroke="rgba(241,245,249,0.54)" stroke-width="1.5"/>
-      `;
+    if (roundedWidth !== frameWidth) {
+      frameWidth = roundedWidth;
+      frameHeight = Math.max(HUD_MIN_HEIGHT, Math.round(shellEl.offsetHeight));
+      updateInnerFrame(frameWidth, frameHeight);
     }
     scalerEl.style.transform = `scale(${scale})`;
   }
+  updateInnerFrame(HUD_BASE_WIDTH, HUD_MIN_HEIGHT);
   fitViewport();
+  syncFrameSize();
   window.addEventListener("resize", fitViewport);
 
   function renderSlots(changedMask: boolean[]): void {
@@ -206,77 +222,86 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
     );
     const slots = alignSlots(fast);
     const slotCount = slots.length;
-    const cellPct = 100 / slotCount;
-    let heroSlotIndex = 0;
     shellEl.dataset.slots = String(slotCount);
-    gridEl.style.setProperty("--slot-count", String(slotCount));
+    shellEl.style.setProperty("--slot-count", String(slotCount));
 
-    gridEl.innerHTML = slots
+    const heroIndex = slots.findIndex(
+      (cand) => cand !== null && cand.augment_id === heroId,
+    );
+    const primaryIndex =
+      heroIndex >= 0 ? heroIndex : slots.findIndex((cand) => cand !== null);
+
+    slotsEl.innerHTML = slots
       .map((cand, index) => {
         const flashCls = changedMask[index] ? " is-slot-flash" : "";
         if (!cand) {
           return `
-            <article class="holo-card is-empty${flashCls}">
-              <div class="card-top-slot"></div>
-              <div class="card-body">
-                <div class="card-left">
-                  <div class="card-top-row"><span class="rank-text">卡 ${index + 1}</span></div>
-                  <div class="card-sub">等待识别</div>
-                </div>
-                <div class="card-wr muted-wr">--</div>
+            <article class="hex-slot hex-slot--hex hex-slot--empty${flashCls}">
+              <div class="hex-slot__head">
+                <span class="hex-tier hex-tier--hex">?</span>
+                <span class="hex-name">卡 ${index + 1}</span>
+              </div>
+              <div class="hex-slot__sub"><span>等待识别</span></div>
+              <div class="hex-meter" aria-hidden="true">
+                <span class="hex-meter__fill hex-meter__fill--hex" style="width:0%"></span>
+                <span class="hex-meter__ticks"></span>
               </div>
             </article>
           `;
         }
 
-        const isHero = cand.augment_id === heroId;
-        if (isHero) heroSlotIndex = index;
+        const isPrimary = index === primaryIndex;
         const tier = computeTier(cand.all_wilson, fast!.hero.win_rate, cand.all_games);
-        const rankText = isHero
+        const hasSamples = cand.all_games > 0;
+        const dimCls = !isPrimary && slotCount >= 3 && index === slotCount - 1 ? " is-dim" : "";
+        const slotClass = `hex-slot ${
+          isPrimary ? "hex-slot--top" : "hex-slot--hex"
+        }${dimCls}${flashCls}`;
+        const tierClass = `hex-tier ${isPrimary ? "hex-tier--top" : "hex-tier--hex"}`;
+        const fillClass = `hex-meter__fill ${
+          isPrimary ? "hex-meter__fill--top" : "hex-meter__fill--hex"
+        }`;
+
+        const badge = isPrimary
           ? isReroll
-            ? `${tier.label} · 相对最稳`
-            : `${tier.label} · 首推`
-          : tier.label;
+            ? `<span class="hex-pick-badge is-reroll">建议刷新</span>`
+            : `<span class="hex-pick-badge">首推</span>`
+          : "";
+        const pending =
+          isPrimary && smartPending
+            ? `<span class="hex-pending"><span class="pulse-dot"></span>AI 分析中</span>`
+            : "";
 
-        const subLine = [
-          cand.top_games > 0 ? `高分 ${pct(cand.top_wilson)}` : "",
-          formatCompactGames(cand.all_games),
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        const subParts = [
+          cand.top_games > 0 ? `<span>高分 ${pct(cand.top_wilson)}</span>` : "",
+          hasSamples ? `<span>${esc(formatCompactGames(cand.all_games))}</span>` : `<span>暂无样本</span>`,
+        ].join("");
 
-        const topRow = isHero
-          ? `<div class="card-top-slot is-hero-slot">
-               <span class="hero-kicker">HERO PICK</span>
-               <span class="hero-laser" aria-hidden="true"><span class="laser-flare"></span></span>
-             </div>`
-          : `<div class="card-top-slot"></div>`;
+        const width = hasSamples ? meterWidth(cand.all_wilson) : 0;
 
         return `
-          <article class="holo-card${isHero ? " is-hero" : ""}${flashCls}">
-            ${topRow}
-            <div class="card-body">
-              <div class="card-left">
-                <div class="card-top-row">
-                  <span class="rank-text${isHero ? " is-hero-rank" : ""}">${esc(rankText)}</span>
-                </div>
-                <div class="card-sub">${esc(subLine || "暂无样本")}</div>
-              </div>
-              <div class="card-wr">${cand.all_games > 0 ? pct(cand.all_wilson) : "--"}</div>
+          <article class="${slotClass}">
+            <div class="hex-slot__head">
+              <span class="${tierClass}">${esc(tier.label)}</span>
+              <span class="hex-name">${esc(cand.augment_name)}</span>
+              ${badge}
+              <span class="hex-pct">${hasSamples ? pct(cand.all_wilson) : "--"}</span>
+            </div>
+            <div class="hex-slot__sub">${subParts}${pending}</div>
+            <div class="hex-meter" aria-hidden="true">
+              <span class="${fillClass}" style="width:${width.toFixed(1)}%"></span>
+              <span class="hex-meter__ticks"></span>
             </div>
           </article>
         `;
       })
       .join("");
-
-    // 让中间分界线的发光段精准对齐到当前首推卡正下方（3 卡与 4 卡共用同一套比例）
-    divGlowEl.style.width = `${cellPct * 0.972}%`;
-    divGlowEl.style.left = `${heroSlotIndex * cellPct + cellPct * 0.014}%`;
   }
 
   function renderSummary(): void {
     if (!fast) return;
-    summaryEl.innerHTML = buildSummaryHtml(fast, smart, smartPending);
+    summaryEl.innerHTML = buildBriefHtml(fast, smart);
+    syncFrameSize();
   }
 
   await listen<FastLayerPayload>(eventNames.hudFast, (event) => {
@@ -307,20 +332,17 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   await listen<SmartLayerPayload>(eventNames.hudSmart, (event) => {
     if (fast && event.payload.analysis_id === fast.analysis_id) {
-      const prevHero = resolveHeroCandidateId(fast, smart);
       smart = event.payload;
       smartPending = false;
-      const nextHero = resolveHeroCandidateId(fast, smart);
-      if (prevHero !== nextHero) {
-        renderSlots([]);
-      }
+      // AI 结果会改变首推卡标记与“分析中”提示，无论是否换卡都重绘一次卡片区。
+      renderSlots([]);
       renderSummary();
     }
   });
 
   await listen<void>(eventNames.hudHide, () => {
     visible = false;
-    // 自动隐藏代表本轮选卡结束，清空缓存内容，避免之后按 F10 重新显示旧卡片。
+    // 自动隐藏代表本轮选卡结束，清空缓存内容，避免之后重新显示旧卡片。
     fast = null;
     smart = null;
     smartPending = false;
