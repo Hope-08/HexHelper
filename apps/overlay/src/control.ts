@@ -56,7 +56,15 @@ interface HudSettingsState {
   item_hud_enabled: boolean;
   item_hud_always_show: boolean;
   card_hud_enabled: boolean;
+  card_source: ItemDataSource;
+  champ_select_hud_enabled: boolean;
+  champ_select_source: ItemDataSource;
 }
+
+type Stage = "overview" | "champ" | "hex" | "build" | "data";
+type Selected = "champ" | "hex" | "hex-side" | "build" | "data";
+type AugTier = "prism" | "gold" | "silver";
+type AugMotif = "loop" | "bulb" | "gauntlet" | "missile" | "flame" | "ice";
 
 function hudStateFromView(view: SettingsView): HudSettingsState {
   return {
@@ -65,6 +73,9 @@ function hudStateFromView(view: SettingsView): HudSettingsState {
     item_hud_enabled: view.item_hud_enabled,
     item_hud_always_show: view.item_hud_always_show,
     card_hud_enabled: view.card_hud_enabled,
+    card_source: view.card_source,
+    champ_select_hud_enabled: view.champ_select_hud_enabled,
+    champ_select_source: view.champ_select_source,
   };
 }
 
@@ -79,14 +90,129 @@ const PROTO_URL: Record<Protocol, string> = {
 const THEMES: Array<{
   id: ProjectTheme;
   label: string;
-  swatch: string;
 }> = [
-  { id: "eclipse", label: "源计划：净化", swatch: "#a855f7" },
-  { id: "pyre", label: "源计划：林", swatch: "#f05a37" },
-  { id: "frost", label: "源计划：联合", swatch: "#22c7e5" },
+  { id: "eclipse", label: "源计划：净化（薇恩）" },
+  { id: "pyre", label: "源计划：林（易）" },
+  { id: "frost", label: "源计划：联合（艾希）" },
 ];
 
 const AI_TEST_IDLE = "关闭 AI 仍可编辑配置和测试连接；未配置时，底栏会自动显示本地胜率推荐。";
+
+const AUG_SVGS: Record<AugMotif, string> = {
+  loop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18.2 8a4 4 0 0 0-6.2 0L6 16a4 4 0 1 1 0-8l6 8a4 4 0 0 0 6.2 0"/></svg>`,
+  bulb: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2v.3h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2z"/></svg>`,
+  gauntlet: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6l8-4z"/><circle cx="12" cy="11" r="2.2" fill="currentColor"/></svg>`,
+  missile: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 19L19 5M14 5h5v5M5 14l5 5"/></svg>`,
+  flame: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c2 4 6 6 6 11a6 6 0 1 1-12 0c0-3 2-5 3-7 0 2 2 3 2 3s1-4 1-7z"/></svg>`,
+  ice: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M2 12h20M5 5l14 14M19 5L5 19"/></svg>`,
+};
+
+const ITEM_FALLBACK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 5-7 13L5 8z"/><path d="M5 8h14"/></svg>`;
+
+interface DemoHero {
+  name: string;
+  wr: string;
+  delta: number;
+}
+
+const DEMO_HEROES: DemoHero[] = [
+  { name: "拉克丝", wr: "51.8%", delta: 0 },
+  { name: "艾希", wr: "+2.4%", delta: 2.4 },
+  { name: "安妮", wr: "+1.6%", delta: 1.6 },
+  { name: "布隆", wr: "+0.9%", delta: 0.9 },
+  { name: "亚索", wr: "+0.4%", delta: 0.4 },
+  { name: "盖伦", wr: "-0.2%", delta: -0.2 },
+];
+
+interface DemoCard {
+  title: string;
+  tier: AugTier;
+  tag: string;
+  wr: string;
+  ico: AugMotif;
+  hit: boolean;
+}
+
+const DEMO_CARDS: DemoCard[] = [
+  { title: "无限循环往复", tier: "prism", tag: "S · 首推", wr: "51.0%", ico: "loop", hit: true },
+  { title: "尤里卡", tier: "prism", tag: "A", wr: "50.1%", ico: "bulb", hit: false },
+  { title: "珠光护手", tier: "gold", tag: "B", wr: "47.2%", ico: "gauntlet", hit: false },
+];
+
+interface DemoCombo {
+  name: string;
+  wr: string;
+  hit: boolean;
+  icos: Array<[AugTier, AugMotif]>;
+  note: string;
+}
+
+const DEMO_COMBOS: DemoCombo[] = [
+  {
+    name: "无限火力流",
+    wr: "54.8%",
+    hit: true,
+    icos: [
+      ["prism", "loop"],
+      ["prism", "bulb"],
+      ["gold", "missile"],
+    ],
+    note: "自动命中：无限循环往复 + 尤里卡",
+  },
+  {
+    name: "暴击爆发流",
+    wr: "52.6%",
+    hit: false,
+    icos: [
+      ["gold", "gauntlet"],
+      ["gold", "flame"],
+      ["silver", "missile"],
+    ],
+    note: "缺爆发时优先，大招秒后排",
+  },
+  {
+    name: "风筝消耗流",
+    wr: "51.9%",
+    hit: false,
+    icos: [
+      ["prism", "bulb"],
+      ["silver", "ice"],
+      ["gold", "flame"],
+    ],
+    note: "短手多时压制力拉满",
+  },
+];
+
+interface DemoRank {
+  tier: AugTier;
+  ico: AugMotif;
+  name: string;
+  wr: string;
+  hit: boolean;
+}
+
+const DEMO_RANKS: DemoRank[] = [
+  { tier: "prism", ico: "loop", name: "无限循环往复", wr: "51.0%", hit: true },
+  { tier: "prism", ico: "bulb", name: "尤里卡", wr: "50.1%", hit: true },
+  { tier: "gold", ico: "gauntlet", name: "珠光护手", wr: "47.2%", hit: true },
+  { tier: "gold", ico: "missile", name: "魔法飞弹", wr: "49.4%", hit: false },
+];
+
+interface DemoBuild {
+  items: string[];
+  wr: string;
+}
+
+const DEMO_BUILDS: DemoBuild[] = [
+  { items: ["卢登的回声", "影焰", "灭世者的死亡之帽"], wr: "56.2%" },
+  { items: ["黯炎火炬", "莫雷洛秘典", "中娅沙漏"], wr: "54.1%" },
+  { items: ["卢登的回声", "影焰", "虚空之杖"], wr: "53.4%" },
+  { items: ["莫雷洛秘典", "灭世者的死亡之帽", "虚空之杖"], wr: "52.3%" },
+  { items: ["黯炎火炬", "兰德里的折磨", "灭世者的死亡之帽"], wr: "51.8%" },
+];
+
+const DEMO_HERO_TOKENS = DEMO_HEROES.map((hero) => hero.name);
+const DEMO_ITEM_TOKENS = Array.from(new Set(DEMO_BUILDS.flatMap((build) => build.items)));
 
 function isLocalOllamaUrl(url: string): boolean {
   const lower = url.trim().toLowerCase();
@@ -168,6 +294,14 @@ function requestFromDraft(draft: Draft): SaveSettingsRequest {
   };
 }
 
+function sourceLabel(source: ItemDataSource): string {
+  return source === "aramhex" ? "aramhex-data" : "腾讯国服";
+}
+
+function augIcon(tier: AugTier, motif: AugMotif, extraClass = ""): string {
+  return `<span class="aug-ico ${tier}${extraClass ? ` ${extraClass}` : ""}" aria-hidden="true">${AUG_SVGS[motif]}</span>`;
+}
+
 export async function mountControlWindow(root: HTMLElement): Promise<void> {
   document.body.dataset.windowRole = "control";
   let currentTheme = loadSavedTheme();
@@ -195,202 +329,68 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   let showApiKey = false;
   let lastCheckedAt = nowShortDateTime();
   let aiModalOpen = false;
-  let compareOpen = false;
   let compareLoading = false;
   let compareError: string | null = null;
   let compareView: ItemComparisonView | null = null;
+  let compareFetched = false;
   let compareReqId = 0;
   let feedbackTimer: number | null = null;
   let lastFocus: HTMLElement | null = null;
+
+  let stage: Stage = "overview";
+  let selected: Selected = "hex";
+  let sideVisible = true;
+  const heroIconUrls = new Map<string, string>();
+  const itemIconUrls = new Map<string, string>();
+  const requestedHeroTokens = new Set<string>();
+  const requestedItemNames = new Set<string>();
 
   const fetchedModels = new Map<string, string[]>();
 
   root.innerHTML = `
     <div class="control-stage-scaler" id="control-scaler">
-      <div class="win-shell">
-        <div class="chassis-splash" aria-hidden="true">
-          <div class="splash-layer splash-eclipse"></div>
-          <div class="splash-layer splash-pyre"></div>
-          <div class="splash-layer splash-frost"></div>
-        </div>
-        <div class="chassis-vignette" aria-hidden="true"></div>
-
+      <div class="win-shell" id="win-shell" data-stage="overview">
         <div class="console-main" id="console-main">
-          <header class="titlebar">
-            <div class="tb-drag" data-tauri-drag-region>
-              <span class="tb-wordmark" data-tauri-drag-region>PROJECT :: HEX-OS</span>
-              <span class="tb-hint" data-tauri-drag-region>建议无边框/窗口化 · 点 × 缩至托盘</span>
+          <header class="topbar" data-tauri-drag-region>
+            <div class="tb-left" data-tauri-drag-region>
+              <span class="brand" data-tauri-drag-region>HEXHELPER</span>
+              <span class="badge num" id="patch-badge" title="当前知识库补丁版本"></span>
+              <span class="live" id="watcher-pill" title="">
+                <i id="watcher-dot"></i>
+                <span id="watcher-text"></span>
+              </span>
             </div>
-            <div class="win-controls">
-              <button type="button" class="win-btn" id="btn-win-min" title="最小化" aria-label="最小化">
-                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 5H8.5" stroke="currentColor" stroke-width="1.2"/></svg>
-              </button>
-              <button type="button" class="win-btn" id="btn-win-max" title="最大化 / 还原" aria-label="最大化或还原">
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" stroke="currentColor" stroke-width="1.15"/></svg>
-              </button>
-              <button type="button" class="win-btn" id="btn-win-close" title="隐藏至系统托盘继续后台守望" aria-label="隐藏至系统托盘">
-                <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2L8 8M8 2L2 8" stroke="currentColor" stroke-width="1.2"/></svg>
-              </button>
+            <nav class="stage-tabs" id="stage-tabs" role="tablist" aria-label="全息舞台切换">
+              <button type="button" class="stage-tab active" data-stage="overview" role="tab" aria-selected="true">总览</button>
+              <button type="button" class="stage-tab" data-stage="champ" role="tab" aria-selected="false">01 选英雄</button>
+              <button type="button" class="stage-tab" data-stage="hex" role="tab" aria-selected="false">02 海克斯</button>
+              <button type="button" class="stage-tab" data-stage="build" role="tab" aria-selected="false">03 出装</button>
+              <button type="button" class="stage-tab" data-stage="data" role="tab" aria-selected="false">数据来源</button>
+            </nav>
+            <div class="tb-right">
+              <span class="tb-source">当前：<strong class="num" id="tb-src"></strong></span>
+              <button type="button" class="tb-btn" id="btn-open-ai">✦ AI 设置</button>
+              <div class="sw-wrap" id="master-wrap" data-paused="false" title="开启后只在海克斯大乱斗中生效：识别海克斯选卡并显示海克斯 HUD，打开商店时显示装备 HUD">
+                <span>总开关</span>
+                <button type="button" role="switch" aria-checked="true" aria-label="启用总开关" class="sw gold" id="sw-auto-detect"></button>
+              </div>
+              <div class="win-btns">
+                <button type="button" class="win-btn" id="btn-win-min" title="最小化" aria-label="最小化">─</button>
+                <button type="button" class="win-btn" id="btn-win-max" title="最大化 / 还原" aria-label="最大化或还原">□</button>
+                <button type="button" class="win-btn win-btn--close" id="btn-win-close" title="隐藏至系统托盘继续后台守望" aria-label="隐藏至系统托盘">×</button>
+              </div>
             </div>
           </header>
 
-          <section class="cmd-header" aria-label="总控与守望状态">
-            <div class="brand-cluster">
-              <span class="brand-mark" aria-hidden="true">
-                <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
-                  <path d="M10 2L18 10L10 18L2 10L10 2Z" stroke="currentColor" stroke-width="1.6"/>
-                  <path d="M10 6.5L13.5 10L10 13.5L6.5 10L10 6.5Z" fill="currentColor"/>
-                </svg>
-              </span>
-              <div class="brand-stack">
-                <div class="brand-row">
-                  <span class="app-name">HexHelper</span>
-                  <span class="patch-badge" id="patch-badge" title="当前知识库补丁版本"></span>
-                </div>
-                <div class="watch-pill" id="watcher-pill" title="">
-                  <span class="dot" id="watcher-dot"></span>
-                  <span class="ellipsis" id="watcher-text"></span>
-                </div>
-              </div>
-            </div>
+          <main class="stage-wrap" aria-label="中央 16:9 全息对局舞台">
+            <div class="hx-canvas" id="hx-canvas" data-stage="overview"></div>
+          </main>
 
-            <div class="feedback-slot" aria-live="polite">
-              <span class="feedback-chip ellipsis" id="feedback-chip"></span>
-            </div>
+          <footer class="inspector" id="inspector" aria-label="底部动态属性栏"></footer>
+        </div>
 
-            <div class="master-wrap" id="master-wrap" data-paused="false" title="开启后只在海克斯大乱斗中生效：识别海克斯选卡并显示海克斯 HUD，打开商店时显示装备 HUD">
-              <div class="master-labels">
-                <div class="master-title">启用</div>
-              </div>
-              <button type="button" role="switch" aria-checked="true" aria-label="启用总开关" class="toggle lg" id="sw-auto-detect"></button>
-            </div>
-          </section>
-
-          <div class="main-stage">
-            <div class="panel-frame" id="panel-augment">
-              <section class="panel-inner" aria-label="海克斯 HUD">
-                <div class="panel-head">
-                  <div class="panel-title-group">
-                    <span class="panel-title">海克斯 HUD</span>
-                    <span class="tag num" id="aug-source-tag" title="海克斯 HUD 固定使用 aramhex-data 单源，不受装备源切换影响">aramhex-data</span>
-                  </div>
-                  <button type="button" role="switch" aria-checked="true" aria-label="显示或隐藏海克斯 HUD" class="toggle" id="sw-card-hud"></button>
-                </div>
-
-                <button type="button" class="btn btn-full" id="btn-preview-hud">预览海克斯 HUD</button>
-
-                <div class="divider"></div>
-
-                <div class="ai-subblock" aria-label="AI 建议">
-                  <div class="ai-head">
-                    <div class="ai-title-wrap">
-                      <span>AI 建议</span>
-                      <span class="tag">可选</span>
-                    </div>
-                    <button type="button" role="switch" aria-checked="true" aria-label="启用 AI 建议" class="toggle" id="sw-ai-enabled"></button>
-                  </div>
-
-                  <div class="ai-recess">
-                    <div class="ai-recess-top">
-                      <span class="ai-state-left">
-                        <span class="dot" id="ai-dot"></span>
-                        <span id="ai-state-label">已启用</span>
-                      </span>
-                      <span class="ai-proto" id="ai-proto-label"></span>
-                    </div>
-                    <div class="ai-model-line num ellipsis" id="ai-model-label"></div>
-                    <div class="ai-purpose">开启后在 HUD 底栏补充阵容与联动提示</div>
-                  </div>
-
-                  <button type="button" class="btn btn-full" id="btn-open-ai">配置 AI 建议</button>
-                </div>
-              </section>
-            </div>
-
-            <div class="panel-frame" id="panel-build">
-              <section class="panel-inner" aria-label="装备 HUD">
-                <div class="panel-head">
-                  <div class="panel-title-group">
-                    <span class="panel-title">装备 HUD</span>
-                  </div>
-                  <button type="button" role="switch" aria-checked="true" aria-label="显示或隐藏装备 HUD" class="toggle" id="sw-item-hud"></button>
-                </div>
-
-                <div class="always-row" id="always-row" data-active="false" title="开启后不依赖商店检测，持续展示">
-                  <span class="always-label">始终显示装备 HUD</span>
-                  <button type="button" role="switch" aria-checked="false" aria-label="始终显示装备 HUD" class="toggle" id="sw-item-always"></button>
-                </div>
-
-                <div class="ctrl-group">
-                  <span class="ctrl-label">数据源</span>
-                  <div class="segmented" id="seg-item-source" role="group" aria-label="装备数据源">
-                    <button type="button" class="seg-btn num" data-source="aramhex" aria-pressed="true">aramhex-data · 前5%</button>
-                    <button type="button" class="seg-btn" data-source="tencent" aria-pressed="false">腾讯国服 · 全分段</button>
-                  </div>
-                  <div class="criteria-line num" id="source-note"></div>
-                </div>
-
-                <div class="ctrl-group">
-                  <span class="ctrl-label">HUD 尺寸</span>
-                  <div class="segmented" id="seg-item-mode" role="group" aria-label="装备 HUD 尺寸">
-                    <button type="button" class="seg-btn" data-mode="full" aria-pressed="true">完整 · 5套</button>
-                    <button type="button" class="seg-btn" data-mode="compact" aria-pressed="false">紧凑 · 3套</button>
-                  </div>
-                </div>
-
-                <div class="btn-row">
-                  <button type="button" class="btn btn-primary" id="btn-open-compare">双源对照</button>
-                  <button type="button" class="btn" id="btn-preview-item-hud">预览装备 HUD</button>
-                </div>
-              </section>
-            </div>
-          </div>
-
-          <section class="sync-bar" aria-label="大数据更新">
-            <div class="sync-top">
-              <div class="sync-title-wrap">
-                <span class="sync-title">大数据更新</span>
-                <button type="button" class="help-icon" aria-label="自动更新规则说明">?</button>
-                <div class="rule-popover" role="tooltip">
-                  <div>• 每 6 小时自动检查更新；同步失败时保留旧缓存。</div>
-                  <div>• 本地腾讯缓存未满 1 小时且覆盖全部英雄时，自动检查会跳过重复全量抓取。</div>
-                  <div>• 点击「检查更新」会强制刷新腾讯国服；aramhex-data 只做轻量检查。</div>
-                </div>
-              </div>
-
-              <div class="sync-right">
-                <span class="last-check num" id="sync-time"></span>
-                <button type="button" class="btn btn-sm" id="btn-check-sync">检查更新</button>
-              </div>
-            </div>
-
-            <div class="sync-cards">
-              <div class="src-card" id="src-aram-card" data-has-err="false" tabindex="0">
-                <div class="src-left">
-                  <span class="dot" id="aram-dot"></span>
-                  <span class="src-name num">aramhex-data</span>
-                  <span class="src-meta num ellipsis" id="aram-meta"></span>
-                </div>
-                <span class="tag" id="aram-tag"></span>
-                <div class="src-err-popover" id="aram-err-popover"></div>
-              </div>
-
-              <div class="src-card" id="src-qq-card" data-has-err="false" tabindex="0">
-                <div class="src-left">
-                  <span class="dot" id="qq-dot"></span>
-                  <span class="src-name">腾讯国服</span>
-                  <span class="src-meta num ellipsis" id="qq-meta"></span>
-                </div>
-                <span class="tag" id="qq-tag"></span>
-                <div class="src-err-popover" id="qq-err-popover"></div>
-              </div>
-            </div>
-          </section>
-
-          <section class="theme-bar" aria-label="外观主题">
-            <span class="theme-label" title="同步到主控台、海克斯 HUD 与装备 HUD">外观主题</span>
-            <div class="theme-chips" id="theme-row" role="group" aria-label="切换外观主题"></div>
-          </section>
+        <div class="feedback-slot" aria-live="polite">
+          <span class="feedback-chip ellipsis" id="feedback-chip"></span>
         </div>
 
         <div class="modal-backdrop" id="ai-modal" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
@@ -398,7 +398,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
             <div class="modal modal-ai">
               <div class="modal-head">
                 <div class="modal-title-wrap">
-                  <span class="modal-title" id="ai-modal-title">配置 AI 建议</span>
+                  <span class="modal-title" id="ai-modal-title">AI 配置</span>
                 </div>
                 <button type="button" class="modal-close" id="btn-close-ai" aria-label="关闭弹窗" title="关闭 (Esc)">
                   <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.35"/></svg>
@@ -409,6 +409,11 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
                 <div class="always-row">
                   <span class="always-label">启用 AI 建议</span>
                   <button type="button" role="switch" aria-checked="true" aria-label="启用 AI 建议" class="toggle" id="sw-ai-modal-enabled"></button>
+                </div>
+
+                <div class="field">
+                  <label for="ai-profile">配置档案 <span id="ai-profile-note">切换后保存即启用当前配置</span></label>
+                  <select id="ai-profile" class="select mono"></select>
                 </div>
 
                 <div class="form-2col">
@@ -445,8 +450,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
                   <label for="ai-key">API 密钥 <span>仅显示掩码，不展示已保存密钥</span></label>
                   <div class="input-row">
                     <input id="ai-key" type="password" class="input mono" value="" autocomplete="off" spellcheck="false" />
-                    <button type="button" class="btn" id="btn-key-vis" title="仅显示/隐藏本次输入内容">显示</button>
-                    <button type="button" class="btn" id="btn-key-clear" title="保存后清除已保存密钥">清除</button>
+                    <button type="button" class="btn xs" id="btn-key-vis" title="仅显示/隐藏本次输入内容">显示</button>
+                    <button type="button" class="btn xs" id="btn-key-clear" title="保存后清除已保存密钥">清除</button>
                   </div>
                 </div>
 
@@ -455,7 +460,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
                   <div class="model-combo">
                     <div class="input-row">
                       <input id="ai-model" type="text" class="input mono" placeholder="输入或选择模型" autocomplete="off" spellcheck="false" />
-                      <button type="button" class="btn" id="btn-fetch-models">拉取模型列表</button>
+                      <button type="button" class="btn xs" id="btn-fetch-models">拉取模型列表</button>
                     </div>
                     <div class="model-dd" id="model-dd" role="listbox" aria-label="模型列表"></div>
                   </div>
@@ -469,30 +474,8 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
                 <span class="panel-footnote">配置仅保存在本机用户目录</span>
                 <div class="modal-actions">
                   <button type="button" class="btn" id="btn-test-ai">测试连接</button>
-                  <button type="button" class="btn btn-primary" id="btn-save-ai">保存</button>
+                  <button type="button" class="btn primary" id="btn-save-ai">保存</button>
                 </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="modal-backdrop" id="dual-modal" role="dialog" aria-modal="true" aria-labelledby="dual-modal-title">
-          <div class="modal-shell">
-            <div class="modal modal-dual">
-              <div class="modal-head">
-                <div class="modal-title-wrap">
-                  <span class="modal-title" id="dual-modal-title">双源对照</span>
-                  <span class="tag tag-accent ellipsis" id="dual-hero-tag" style="max-width:320px;"></span>
-                </div>
-                <button type="button" class="modal-close" id="btn-close-dual" aria-label="关闭弹窗" title="关闭 (Esc)">
-                  <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.35"/></svg>
-                </button>
-              </div>
-
-              <div class="dual-grid" id="dual-grid"></div>
-
-              <div class="dual-foot">
-                装备 HUD 一次只显示一个数据源；这里仅用于横向对比，指标不混用
               </div>
             </div>
           </div>
@@ -502,50 +485,28 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   `;
 
   const controlScalerEl = requireElement<HTMLDivElement>("#control-scaler", root);
+  const shellEl = requireElement<HTMLDivElement>("#win-shell", root);
   const mainEl = requireElement<HTMLDivElement>("#console-main", root);
   const winMinBtn = requireElement<HTMLButtonElement>("#btn-win-min", root);
   const winMaxBtn = requireElement<HTMLButtonElement>("#btn-win-max", root);
   const winCloseBtn = requireElement<HTMLButtonElement>("#btn-win-close", root);
   const patchBadgeEl = requireElement<HTMLSpanElement>("#patch-badge", root);
-  const watcherPillEl = requireElement<HTMLDivElement>("#watcher-pill", root);
-  const watcherDotEl = requireElement<HTMLSpanElement>("#watcher-dot", root);
+  const watcherPillEl = requireElement<HTMLSpanElement>("#watcher-pill", root);
+  const watcherDotEl = requireElement<HTMLElement>("#watcher-dot", root);
   const watcherTextEl = requireElement<HTMLSpanElement>("#watcher-text", root);
-  const feedbackChipEl = requireElement<HTMLSpanElement>("#feedback-chip", root);
+  const tbSrcEl = requireElement<HTMLElement>("#tb-src", root);
   const masterWrapEl = requireElement<HTMLDivElement>("#master-wrap", root);
   const swAutoDetect = requireElement<HTMLButtonElement>("#sw-auto-detect", root);
-  const augSourceTagEl = requireElement<HTMLSpanElement>("#aug-source-tag", root);
-  const swCardHud = requireElement<HTMLButtonElement>("#sw-card-hud", root);
-  const previewHudBtn = requireElement<HTMLButtonElement>("#btn-preview-hud", root);
-  const swAiEnabled = requireElement<HTMLButtonElement>("#sw-ai-enabled", root);
-  const aiDotEl = requireElement<HTMLSpanElement>("#ai-dot", root);
-  const aiStateLabelEl = requireElement<HTMLSpanElement>("#ai-state-label", root);
-  const aiProtoLabelEl = requireElement<HTMLSpanElement>("#ai-proto-label", root);
-  const aiModelLabelEl = requireElement<HTMLDivElement>("#ai-model-label", root);
+  const stageTabsEl = requireElement<HTMLElement>("#stage-tabs", root);
+  const canvasEl = requireElement<HTMLDivElement>("#hx-canvas", root);
+  const inspectorEl = requireElement<HTMLElement>("#inspector", root);
+  const feedbackChipEl = requireElement<HTMLSpanElement>("#feedback-chip", root);
   const openAiBtn = requireElement<HTMLButtonElement>("#btn-open-ai", root);
-  const swItemHud = requireElement<HTMLButtonElement>("#sw-item-hud", root);
-  const swItemAlways = requireElement<HTMLButtonElement>("#sw-item-always", root);
-  const alwaysRowEl = requireElement<HTMLDivElement>("#always-row", root);
-  const segSourceEl = requireElement<HTMLDivElement>("#seg-item-source", root);
-  const sourceNoteEl = requireElement<HTMLDivElement>("#source-note", root);
-  const segModeEl = requireElement<HTMLDivElement>("#seg-item-mode", root);
-  const openCompareBtn = requireElement<HTMLButtonElement>("#btn-open-compare", root);
-  const previewItemHudBtn = requireElement<HTMLButtonElement>("#btn-preview-item-hud", root);
-  const syncTimeEl = requireElement<HTMLSpanElement>("#sync-time", root);
-  const checkSyncBtn = requireElement<HTMLButtonElement>("#btn-check-sync", root);
-  const aramCardEl = requireElement<HTMLDivElement>("#src-aram-card", root);
-  const aramDotEl = requireElement<HTMLSpanElement>("#aram-dot", root);
-  const aramMetaEl = requireElement<HTMLSpanElement>("#aram-meta", root);
-  const aramTagEl = requireElement<HTMLSpanElement>("#aram-tag", root);
-  const aramPopEl = requireElement<HTMLDivElement>("#aram-err-popover", root);
-  const qqCardEl = requireElement<HTMLDivElement>("#src-qq-card", root);
-  const qqDotEl = requireElement<HTMLSpanElement>("#qq-dot", root);
-  const qqMetaEl = requireElement<HTMLSpanElement>("#qq-meta", root);
-  const qqTagEl = requireElement<HTMLSpanElement>("#qq-tag", root);
-  const qqPopEl = requireElement<HTMLDivElement>("#qq-err-popover", root);
-  const themeRowEl = requireElement<HTMLDivElement>("#theme-row", root);
   const aiModalEl = requireElement<HTMLDivElement>("#ai-modal", root);
   const swAiModalEnabled = requireElement<HTMLButtonElement>("#sw-ai-modal-enabled", root);
   const closeAiBtn = requireElement<HTMLButtonElement>("#btn-close-ai", root);
+  const aiProfileEl = requireElement<HTMLSelectElement>("#ai-profile", root);
+  const aiProfileNoteEl = requireElement<HTMLSpanElement>("#ai-profile-note", root);
   const aiProtocolEl = requireElement<HTMLSelectElement>("#ai-protocol", root);
   const aiEffortEl = requireElement<HTMLSelectElement>("#ai-effort", root);
   const aiUrlEl = requireElement<HTMLInputElement>("#ai-url", root);
@@ -559,10 +520,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   const testBoxEl = requireElement<HTMLDivElement>("#test-box", root);
   const testAiBtn = requireElement<HTMLButtonElement>("#btn-test-ai", root);
   const saveAiBtn = requireElement<HTMLButtonElement>("#btn-save-ai", root);
-  const dualModalEl = requireElement<HTMLDivElement>("#dual-modal", root);
-  const dualHeroTagEl = requireElement<HTMLSpanElement>("#dual-hero-tag", root);
-  const closeDualBtn = requireElement<HTMLButtonElement>("#btn-close-dual", root);
-  const dualGridEl = requireElement<HTMLDivElement>("#dual-grid", root);
 
   function fitControlScale(): void {
     const baseWidth = controlScalerEl.offsetWidth;
@@ -583,6 +540,85 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   function currentProfile(): DraftProfile | null {
     const idx = activeProfileIndex();
     return idx >= 0 ? draft.profiles[idx] : null;
+  }
+
+  function unifiedSource(): ItemDataSource | null {
+    return hudState.item_source === hudState.card_source &&
+      hudState.item_source === hudState.champ_select_source
+      ? hudState.item_source
+      : null;
+  }
+
+  function heroTokensOf(name: string): string[] {
+    const trimmed = name.trim();
+    if (!trimmed) return [];
+    const parts = trimmed
+      .split("·")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return parts.length > 1 ? [trimmed, parts[parts.length - 1]] : [trimmed];
+  }
+
+  function heroIconUrl(name: string): string | undefined {
+    const direct = heroIconUrls.get(name);
+    if (direct) return direct;
+    for (const token of heroTokensOf(name)) {
+      const url = heroIconUrls.get(token);
+      if (url) return url;
+    }
+    return undefined;
+  }
+
+  function heroAvatar(name: string, extraClass = ""): string {
+    const url = heroIconUrl(name);
+    const cls = `hero-ava${extraClass ? ` ${extraClass}` : ""}`;
+    if (url) {
+      return `<img class="${cls}" src="${esc(url)}" alt="" />`;
+    }
+    return `<span class="${cls} hero-ava--fallback" aria-hidden="true">${esc(name.slice(0, 1))}</span>`;
+  }
+
+  function itemIcon(name: string, extraClass = ""): string {
+    const url = itemIconUrls.get(name);
+    const cls = `item-ico${extraClass ? ` ${extraClass}` : ""}`;
+    if (url) {
+      return `<img class="${cls}" src="${esc(url)}" alt="" />`;
+    }
+    return `<span class="${cls} item-ico--fallback" title="${esc(name)}" aria-hidden="true">${ITEM_FALLBACK_SVG}</span>`;
+  }
+
+  async function ensureIcons(heroTokens: string[], itemTokens: string[]): Promise<void> {
+    const freshHeroes = Array.from(new Set(heroTokens.map((t) => t.trim()).filter(Boolean))).filter(
+      (token) => !requestedHeroTokens.has(token),
+    );
+    const freshItems = Array.from(new Set(itemTokens.map((t) => t.trim()).filter(Boolean))).filter(
+      (name) => !requestedItemNames.has(name),
+    );
+    if (freshHeroes.length === 0 && freshItems.length === 0) return;
+    freshHeroes.forEach((token) => requestedHeroTokens.add(token));
+    freshItems.forEach((name) => requestedItemNames.add(name));
+    const [heroes, items] = await Promise.all([
+      freshHeroes.length > 0
+        ? api.resolveHeroIcons(freshHeroes).catch(() => ({}) as Record<string, string>)
+        : Promise.resolve({} as Record<string, string>),
+      freshItems.length > 0
+        ? api.resolveItemIcons(freshItems).catch(() => ({}) as Record<string, string>)
+        : Promise.resolve({} as Record<string, string>),
+    ]);
+    let changed = false;
+    for (const [token, url] of Object.entries(heroes)) {
+      if (url && heroIconUrls.get(token) !== url) {
+        heroIconUrls.set(token, url);
+        changed = true;
+      }
+    }
+    for (const [name, url] of Object.entries(items)) {
+      if (url && itemIconUrls.get(name) !== url) {
+        itemIconUrls.set(name, url);
+        changed = true;
+      }
+    }
+    if (changed) renderCanvas();
   }
 
   function showFeedback(
@@ -617,235 +653,684 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     showFeedback(message, tone);
   }
 
+  function renderStageTabs(): void {
+    stageTabsEl.querySelectorAll<HTMLButtonElement>("[data-stage]").forEach((btn) => {
+      const active = btn.dataset.stage === stage;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    shellEl.dataset.stage = stage;
+  }
+
   function renderMasterAndStatus(): void {
     patchBadgeEl.textContent = status.patch ? `v${status.patch}` : "同步中";
 
     swAutoDetect.setAttribute("aria-checked", String(draft.auto_detect));
     masterWrapEl.dataset.paused = String(!draft.auto_detect);
+    shellEl.classList.toggle("is-paused", !draft.auto_detect);
 
-    if (!draft.auto_detect) {
+    const paused = !draft.auto_detect || watcher.state === "paused";
+    if (paused) {
       watcherPillEl.dataset.kind = "paused";
-      watcherDotEl.className = "dot dot-warn";
+      watcherDotEl.className = "dim";
       watcherTextEl.textContent = "已暂停";
       watcherPillEl.title = "已暂停，可在右上角重新开启";
     } else {
-      const state = watcher.state;
-      const label = watcher.label || "等待进入海克斯大乱斗";
-      watcherTextEl.textContent = label;
-      watcherPillEl.title = label;
-      if (state === "active") {
-        watcherPillEl.dataset.kind = "ingame";
-        watcherDotEl.className = "dot dot-ok";
-      } else if (state === "paused") {
-        watcherPillEl.dataset.kind = "paused";
-        watcherDotEl.className = "dot dot-warn";
-      } else if (state === "syncing") {
-        watcherPillEl.dataset.kind = "syncing";
-        watcherDotEl.className = "dot dot-accent";
-      } else if (state === "sleep") {
-        watcherPillEl.dataset.kind = "";
-        watcherDotEl.className = "dot";
-      } else {
-        watcherPillEl.dataset.kind = "";
-        watcherDotEl.className = "dot dot-ok";
+      watcherPillEl.dataset.kind = watcher.state;
+      watcherDotEl.className = "";
+      watcherTextEl.textContent = "运行中 · 等待对局";
+      watcherPillEl.title = watcher.label || "运行中 · 等待对局";
+    }
+  }
+
+  function renderHudControls(): void {
+    const unified = unifiedSource();
+    tbSrcEl.textContent = unified ? sourceLabel(unified) : "混合";
+    tbSrcEl.title = unified
+      ? `三套 HUD 当前统一使用 ${sourceLabel(unified)}`
+      : "三套 HUD 数据源不一致，可在「数据来源」Tab 统一";
+  }
+
+  function renderGhostCards(large = false): string {
+    return DEMO_CARDS.map(
+      (card) => `
+        <div class="ghost-card${large ? "" : ""}${card.hit ? " lit" : ""}">
+          ${augIcon(card.tier, card.ico, "lg")}
+          <strong>${esc(card.title)}</strong>
+          <small>${esc(card.tag)} · ${esc(card.wr)}</small>
+        </div>`,
+    ).join("");
+  }
+
+  function renderHeroBenchRows(): string {
+    return DEMO_HEROES.slice(1)
+      .map(
+        (hero) => `
+          <div class="mini-row">
+            <span class="left">${heroAvatar(hero.name)}${esc(hero.name)}</span>
+            <strong class="${hero.delta >= 0 ? "pos" : "neg"}">${esc(hero.wr)}</strong>
+          </div>`,
+      )
+      .join("");
+  }
+
+  function renderItemStrip(items: string[], extraClass = ""): string {
+    return items
+      .map((name, index) =>
+        index === 0
+          ? itemIcon(name, extraClass)
+          : `<span class="ico-arrow">›</span>${itemIcon(name, extraClass)}`,
+      )
+      .join("");
+  }
+
+  function renderOverviewCanvas(): string {
+    const current = DEMO_HEROES[0];
+    const core = DEMO_BUILDS[0];
+    const sel = (key: Selected) => (selected === key ? " selected" : "");
+    return `
+      <div class="hud-node ov-champ${sel("champ")}" data-sel="champ" role="button" tabindex="0">
+        <div class="hn-tag"><span>01 英雄推荐</span><em>穿透只读</em></div>
+        <div class="mini-row hi">
+          <span class="left">${heroAvatar(current.name, "lg")}<strong>${esc(current.name)}</strong></span>
+          <strong>${esc(current.wr)}</strong>
+        </div>
+        <div class="mini-sep">备选池 Top 5</div>
+        ${renderHeroBenchRows()}
+      </div>
+
+      <div class="hud-node ov-hex${sel("hex")}" data-sel="hex" role="button" tabindex="0">
+        <div class="hn-tag">
+          <span>02 海克斯推荐<span class="pen-badge">穿透只读</span></span>
+          <em>自动识别</em>
+        </div>
+        <div class="hex-cols">
+          ${DEMO_CARDS.map(
+            (card, index) => `
+              <div class="hex-col${index === 0 ? " best" : ""}">
+                <span class="hex-col-l">${augIcon(card.tier, card.ico, "sm")}<span>${index === 0 ? "S" : index === 1 ? "A" : "B"}</span></span>
+                <strong>${esc(card.wr)}</strong>
+              </div>`,
+          ).join("")}
+        </div>
+        <div class="hex-ai">AI 首推 · 无限循环往复（高频消耗拉扯最稳）</div>
+      </div>
+
+      <button type="button" class="ov-side-pill" data-jump="hex">✦ 选卡时左侧附带「套路 & 排行」图标侧栏（穿透只读）↗</button>
+
+      <div class="ghost-cards">${renderGhostCards()}</div>
+
+      <div class="hud-node ov-item${sel("build")}" data-sel="build" role="button" tabindex="0">
+        <div class="hn-tag"><span>03 出装推荐</span><em>穿透只读</em></div>
+        <div class="mini-sep">核心三件套</div>
+        <div class="mini-row hi ov-core-row">
+          <span class="ico-strip">${renderItemStrip(core.items, "sm")}</span>
+          <strong>56%</strong>
+        </div>
+        <div class="mini-sep">备选方案（5 套）</div>
+        ${DEMO_BUILDS.slice(1, 4)
+          .map(
+            (build) => `
+              <div class="mini-row">
+                <span class="ico-strip">${build.items.map((name) => itemIcon(name, "sm")).join("")}</span>
+                <strong>${esc(build.wr)}</strong>
+              </div>`,
+          )
+          .join("")}
+      </div>
+
+      <div class="canvas-hint">总览 · 局内悬浮窗均为穿透只读（不可点击）· 主控台点击任一节点可切换底部属性栏</div>`;
+  }
+
+  function renderChampCanvas(): string {
+    const current = DEMO_HEROES[0];
+    return `
+      <div class="hud-node cs-panel${selected === "champ" ? " selected" : ""}" data-sel="champ" role="button" tabindex="0">
+        <div class="hn-tag">
+          <span>01 英雄推荐<span class="pen-badge">穿透只读</span></span>
+          <em>自动展示</em>
+        </div>
+        <div class="mini-row hi cs-current-row">
+          <span class="left">
+            ${heroAvatar(current.name, "lg")}
+            <span><strong>${esc(current.name)}</strong><br /><small>当前英雄 · #11</small></span>
+          </span>
+          <strong class="cs-current-wr">${esc(current.wr)}</strong>
+        </div>
+        <div class="mini-sep">Top 3 强化符文预告</div>
+        ${DEMO_CARDS.map(
+          (card) => `
+            <div class="mini-row">
+              <span class="left">${augIcon(card.tier, card.ico, "sm")}${esc(card.title)}</span>
+              <strong>${esc(card.wr)}</strong>
+            </div>`,
+        ).join("")}
+        <div class="mini-sep">备选池 Top 5（胜率差）</div>
+        ${renderHeroBenchRows()}
+      </div>
+
+      <div class="cs-mock">
+        <div class="mock-label">客户端备选池示意（英雄头像由本地缓存解析，无缓存时自动字形占位）</div>
+        <div class="cs-bench">
+          ${DEMO_HEROES.slice(0, 5)
+            .map(
+              (hero, index) => `
+                <div class="cs-bench-item${index === 0 ? " hi" : ""}">
+                  ${heroAvatar(hero.name, "lg")}
+                  <span>${esc(hero.name)}</span>
+                </div>`,
+            )
+            .join("")}
+        </div>
+        <div class="mock-label">队伍选人界面示意</div>
+        <div class="cs-heroes">${Array.from({ length: 21 }, (_, index) => `<i${index === 3 ? ' class="lit"' : ""}></i>`).join("")}</div>
+      </div>
+
+      <div class="canvas-hint">01 选英雄 · 选人阶段贴靠客户端左侧 · 纯展示穿透只读</div>`;
+  }
+
+  function renderHexCanvas(): string {
+    const side = sideVisible
+      ? `
+        <div class="hud-node hx-side${selected === "hex-side" ? " selected" : ""}" data-sel="hex-side" role="button" tabindex="0">
+          <div class="hn-tag">
+            <span>套路 & 排行<span class="pen-badge">穿透只读</span></span>
+            <em>${selected === "hex-side" ? "● 已选中" : "自动高亮"}</em>
+          </div>
+          <div class="hx-side-caption">同屏侧栏 · 第一期示意预览（零点击联动）</div>
+          <div class="side-sec-head"><span>英雄海克斯套路</span><em>自动匹配当前卡</em></div>
+          ${DEMO_COMBOS.map(
+            (combo) => `
+              <div class="combo-card${combo.hit ? " hit" : ""}">
+                <div class="cc-head">
+                  <span>${esc(combo.name)}${combo.hit ? '<span class="hit-tag">命中2</span>' : ""}</span>
+                  <strong>${esc(combo.wr)}</strong>
+                </div>
+                <div class="cc-icons">
+                  <span class="cc-ico-row">${combo.icos.map(([tier, ico]) => augIcon(tier, ico, "sm")).join('<span class="ico-arrow">+</span>')}</span>
+                </div>
+                ${combo.hit ? `<div class="cc-note">${esc(combo.note)}</div>` : ""}
+              </div>`,
+          ).join("")}
+          <div class="side-divider"></div>
+          <div class="side-sec-head"><span>英雄海克斯排行</span><em>● 当前已出现</em></div>
+          ${DEMO_RANKS.map(
+            (rank) => `
+              <div class="rank-row${rank.hit ? " hit" : ""}">
+                ${augIcon(rank.tier, rank.ico, "sm")}
+                <span class="rk-name">${rank.hit ? '<i class="rk-dot"></i>' : ""}${esc(rank.name)}</span>
+                <span class="rk-wr">${esc(rank.wr)}</span>
+              </div>`,
+          ).join("")}
+        </div>`
+      : "";
+
+    return `
+      ${side}
+      <div class="hud-node hx-top${selected === "hex" ? " selected" : ""}" data-sel="hex" role="button" tabindex="0">
+        <div class="hn-tag">
+          <span>02 海克斯推荐（顶栏评分）<span class="pen-badge">穿透只读</span></span>
+          <em>自动识别</em>
+        </div>
+        <div class="hex-cols">
+          ${DEMO_CARDS.map(
+            (card, index) => `
+              <div class="hex-col${index === 0 ? " best" : ""}">
+                <span class="hex-col-l">${augIcon(card.tier, card.ico, "sm")}<span>${index === 0 ? "S · 首推" : index === 1 ? "A" : "B"}</span></span>
+                <strong>${esc(card.wr)}</strong>
+              </div>`,
+          ).join("")}
+        </div>
+        <div class="hex-ai">AI 首推 · 无限循环往复 · 出装 ${itemIcon(DEMO_BUILDS[0].items[0], "xs")} 卢登 › ${itemIcon(DEMO_BUILDS[0].items[2], "xs")} 大帽 › ${itemIcon(DEMO_BUILDS[0].items[1], "xs")} 影焰</div>
+      </div>
+
+      <div class="hx-cards">${renderGhostCards(true)}</div>
+
+      <div class="canvas-hint">02 海克斯 · 局内零点击，识别 3 张卡后自动高亮命中套路与当前出现排行</div>`;
+  }
+
+  function renderBuildCanvas(): string {
+    const builds = hudState.item_hud_mode === "full" ? DEMO_BUILDS : DEMO_BUILDS.slice(0, 3);
+    const core = builds[0];
+    const alts = builds.slice(1);
+    const modeLabel = hudState.item_hud_mode === "full" ? "完整 · 5 套" : "紧凑 · 3 套";
+    return `
+      <div class="bd-mock">
+        <div class="mock-label">局内商店面板示意（打开商店时右侧自动浮现推荐）</div>
+        <div class="bd-grid">${Array.from({ length: 24 }, () => "<i></i>").join("")}</div>
+      </div>
+
+      <div class="hud-node bd-panel${selected === "build" ? " selected" : ""}" data-sel="build" role="button" tabindex="0">
+        <div class="hn-tag">
+          <span>03 出装推荐<span class="pen-badge">穿透只读</span></span>
+          <em>自动展示</em>
+        </div>
+        <div class="mini-sep">核心三件套（${esc(sourceLabel(hudState.item_source))}）</div>
+        <div class="mini-row hi bd-core-row">
+          <span class="ico-strip">${renderItemStrip(core.items, "lg")}</span>
+          <strong class="bd-core-wr">${esc(core.wr)}</strong>
+        </div>
+        <div class="mini-sep">更多推荐方案（${modeLabel}）</div>
+        ${alts
+          .map(
+            (build) => `
+              <div class="mini-row bd-alt-row">
+                <span class="left"><span class="ico-strip">${build.items.map((name) => itemIcon(name)).join("")}</span></span>
+                <strong>${esc(build.wr)}</strong>
+              </div>`,
+          )
+          .join("")}
+      </div>
+
+      <div class="canvas-hint">03 出装 · 装备图标由本地缓存解析，无缓存时自动占位 · 纯展示穿透只读</div>`;
+  }
+
+  function aramMetaText(): string {
+    const error = status.bundle_error?.trim();
+    if (status.bundle_ready) {
+      return `版本 v${status.patch ?? "-"} · ${formatNumber(status.hero_count)} 英雄 / ${formatNumber(status.augment_count)} 符文 · 上次检查 ${lastCheckedAt}${error ? " · 最近更新失败" : ""}`;
+    }
+    if (error) return `同步失败：${error}`;
+    return `同步中 · 上次检查 ${lastCheckedAt}`;
+  }
+
+  function tencentMetaText(): string {
+    const error = status.tencent_error?.trim();
+    if (status.tencent_ready) {
+      return `数据日期 ${status.tencent_date ?? "-"} · ${formatNumber(status.tencent_hero_count)} 英雄全榜 · 日更${error ? " · 最近更新失败" : ""}`;
+    }
+    if (error) return `同步失败：${error}`;
+    return `尚未同步 · 上次检查 ${lastCheckedAt}`;
+  }
+
+  function renderDataCanvas(): string {
+    const unified = unifiedSource();
+    const compareHero = compareView?.hero_name;
+    return `
+      <div class="ds-wrap">
+        <div class="ds-head">
+          <div class="ds-head-title">
+            <strong>数据来源与更新</strong>
+            <span>启动及每 6 小时静默检查更新 · 全部模块共享同一份缓存</span>
+          </div>
+          <div class="ds-head-actions">
+            <button type="button" class="btn-sub" data-action="open-cache">打开缓存目录</button>
+            <button type="button" class="btn-sub" data-action="check-sync"${syncBusy ? " disabled" : ""}>${syncBusy ? "↻ 更新中…" : "↻ 检查更新"}</button>
+          </div>
+        </div>
+
+        <div class="ds-top-grid">
+          <div class="ds-card${unified === "aramhex" ? " active" : ""}" data-src="aramhex" role="button" tabindex="0">
+            <div class="ds-card-head"><strong class="num">aramhex-data</strong><span class="ds-pill">${unified === "aramhex" ? "● 当前使用" : "点击切换"}</span></div>
+            <div class="ds-card-meta">${esc(aramMetaText())}</div>
+            ${status.bundle_error?.trim() ? `<div class="ds-card-err">${esc(status.bundle_error.trim())}</div>` : ""}
+          </div>
+          <div class="ds-card${unified === "tencent" ? " active" : ""}" data-src="tencent" role="button" tabindex="0">
+            <div class="ds-card-head"><strong>腾讯国服 hex_station</strong><span class="ds-pill">${unified === "tencent" ? "● 当前使用" : "点击切换"}</span></div>
+            <div class="ds-card-meta">${esc(tencentMetaText())}</div>
+            ${status.tencent_error?.trim() ? `<div class="ds-card-err">${esc(status.tencent_error.trim())}</div>` : ""}
+          </div>
+        </div>
+
+        <div class="ds-compare">
+          <div class="ds-compare-head">
+            <span class="ds-compare-title" data-cmp-title>双源数据对比${compareHero ? ` · 最近一局：${esc(compareHero)}` : ""}</span>
+            <span class="ds-compare-right">
+              <span class="ds-compare-note">切换数据源同步 01 / 02 / 03</span>
+              <button type="button" class="ds-mini-btn" data-action="cmp-refresh"${compareLoading ? " disabled" : ""}>${compareLoading ? "读取中…" : "↻ 读取最近对局"}</button>
+            </span>
+          </div>
+          <div class="ds-cmp-body" id="data-compare-body"></div>
+        </div>
+
+        <div class="ds-foot">
+          <span class="ds-foot-path ellipsis" title="缓存目录">缓存目录：${esc(status.portable_root || boot.portable_root)}</span>
+          <span class="ds-theme-wrap"><span>外观主题</span><span class="theme-dots" id="theme-row" role="group" aria-label="切换外观主题"></span></span>
+        </div>
+      </div>`;
+  }
+
+  function renderCompareBody(): void {
+    const body = canvasEl.querySelector<HTMLDivElement>("#data-compare-body");
+    if (!body) return;
+    if (compareLoading) {
+      body.innerHTML = `
+        <div class="ds-cmp-state">
+          <span class="tag tag-accent">读取中…</span>
+          <span class="ds-cmp-msg">正在读取最近对局英雄的双源装备数据</span>
+        </div>`;
+      return;
+    }
+    if (compareError) {
+      body.innerHTML = `
+        <div class="ds-cmp-state">
+          <span class="tag tag-err">加载失败</span>
+          <span class="ds-cmp-msg">${esc(compareError)}</span>
+          <button type="button" class="btn-sub" data-action="cmp-refresh">重试</button>
+        </div>`;
+      return;
+    }
+    if (!compareView || !compareView.hero_name) {
+      body.innerHTML = `
+        <div class="ds-cmp-state">
+          <span class="ds-cmp-empty-title">尚未读取到最近对局英雄</span>
+          <span class="ds-cmp-msg">进入一局 ARAM 海克斯大乱斗并识别到英雄后，这里会自动展示该英雄的 aramhex-data 与腾讯国服装备对照。也可以点击「读取最近对局」重新查询。</span>
+          <button type="button" class="btn-sub" data-action="cmp-refresh"${compareLoading ? " disabled" : ""}>读取最近对局</button>
+        </div>`;
+      return;
+    }
+    const activeSource = unifiedSource();
+    const sources: Array<{ key: ItemDataSource; fallback: string; payload: ItemHudPayload | null }> = [
+      { key: "aramhex", fallback: "aramhex-data", payload: compareView.aramhex },
+      { key: "tencent", fallback: "腾讯国服", payload: compareView.tencent },
+    ];
+    const colClass = (key: ItemDataSource): string => (activeSource === key ? "hi" : "");
+    const head = sources
+      .map((source) => {
+        const label = source.payload
+          ? `${source.payload.source_label} · ${source.payload.band_label}`
+          : source.fallback;
+        return `<th class="${colClass(source.key)}">${esc(label)}</th>`;
+      })
+      .join("");
+    const metaRow = sources
+      .map((source) => {
+        const payload = source.payload;
+        const text = !payload
+          ? "暂无数据"
+          : payload.syncing
+            ? "同步中…"
+            : `${payload.data_date || "—"} · ${payload.source_label} · ${payload.band_label}`;
+        return `<td class="${colClass(source.key)}">${esc(text)}</td>`;
+      })
+      .join("");
+    const coreRow = sources
+      .map((source) => `<td class="${colClass(source.key)}">${renderCompareCores(source.payload)}</td>`)
+      .join("");
+    const topRow = sources
+      .map((source) => `<td class="${colClass(source.key)}">${renderCompareTop(source.payload)}</td>`)
+      .join("");
+    body.innerHTML = `
+      <table class="ds-table num">
+        <thead>
+          <tr><th>维度</th>${head}</tr>
+        </thead>
+        <tbody>
+          <tr><td>数据口径</td>${metaRow}</tr>
+          <tr><td>核心路线</td>${coreRow}</tr>
+          <tr><td>单件 Top 5</td>${topRow}</tr>
+        </tbody>
+      </table>`;
+  }
+
+  function compareFlags(item: { low_sample: boolean; low_share: boolean }): string {
+    const flags: string[] = [];
+    if (item.low_sample) flags.push('<span class="cmp-flag">低样本</span>');
+    if (item.low_share) flags.push('<span class="cmp-flag">低占比</span>');
+    return flags.length > 0 ? `<span class="cmp-flags">${flags.join("")}</span>` : "";
+  }
+
+  function renderCompareCores(payload: ItemHudPayload | null): string {
+    if (!payload) return '<span class="ds-empty-tag">暂无数据</span>';
+    if (payload.syncing) return '<span class="ds-empty-tag">同步中…</span>';
+    if (payload.cores.length === 0) return '<span class="ds-empty-tag">暂无核心路线</span>';
+    return payload.cores
+      .slice(0, 3)
+      .map((core: ItemHudCoreRow) => {
+        const names = core.items.join(" › ");
+        const meta = secondaryMetric(core);
+        return `
+          <div class="cmp-line">
+            <span class="cmp-rank num">${core.rank}.</span>
+            <span class="cmp-names" title="${esc(names)} · ${esc(meta)}">${core.items.slice(0, 3).map((name) => itemIcon(name, "xs")).join("")}<em>${esc(names)}</em></span>
+            ${compareFlags(core)}
+            <strong class="cmp-wr">${pct(core.win_rate, 1)}</strong>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function renderCompareTop(payload: ItemHudPayload | null): string {
+    if (!payload) return '<span class="ds-empty-tag">暂无数据</span>';
+    if (payload.syncing) return '<span class="ds-empty-tag">同步中…</span>';
+    if (payload.top10.length === 0) return '<span class="ds-empty-tag">暂无单件数据</span>';
+    return payload.top10
+      .slice(0, 5)
+      .map((item: ItemHudTopItem) => {
+        const meta = secondaryMetric(item);
+        return `
+          <div class="cmp-line">
+            <span class="cmp-rank num">${item.rank}.</span>
+            <span class="cmp-names" title="${esc(item.name)} · ${esc(meta)}">${itemIcon(item.name, "xs")}<em>${esc(item.name)}</em></span>
+            ${compareFlags(item)}
+            <strong class="cmp-wr">${pct(item.win_rate, 1)}</strong>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function updateCompareChrome(): void {
+    const titleEl = canvasEl.querySelector<HTMLElement>("[data-cmp-title]");
+    if (titleEl) {
+      titleEl.textContent = `双源数据对比${compareView?.hero_name ? ` · 最近一局：${compareView.hero_name}` : ""}`;
+    }
+    canvasEl
+      .querySelectorAll<HTMLButtonElement>('.ds-mini-btn[data-action="cmp-refresh"]')
+      .forEach((btn) => {
+        btn.disabled = compareLoading;
+        btn.textContent = compareLoading ? "读取中…" : "↻ 读取最近对局";
+      });
+  }
+
+  function ensureCompareLoaded(): void {
+    if (compareFetched || compareLoading || compareError) return;
+    void loadCompare();
+  }
+
+  async function loadCompare(): Promise<void> {
+    if (compareLoading) return;
+    compareLoading = true;
+    compareError = null;
+    compareReqId += 1;
+    const reqId = compareReqId;
+    if (stage === "data") {
+      renderCompareBody();
+      updateCompareChrome();
+    }
+    try {
+      const view = await api.getItemComparison();
+      if (reqId !== compareReqId) return;
+      compareView = view;
+      compareFetched = true;
+      if (view.hero_name) {
+        const names: string[] = [];
+        for (const payload of [view.aramhex, view.tencent]) {
+          if (!payload) continue;
+          for (const core of payload.cores) names.push(...core.items);
+          for (const item of payload.top10) names.push(item.name);
+        }
+        void ensureIcons(heroTokensOf(view.hero_name), names);
+      }
+    } catch (error) {
+      if (reqId !== compareReqId) return;
+      compareError = messageOf(error);
+    } finally {
+      if (reqId === compareReqId) {
+        compareLoading = false;
+        if (stage === "data") {
+          renderCompareBody();
+          updateCompareChrome();
+        }
       }
     }
+  }
 
-    const augError = status.bundle_error?.trim() ?? "";
-    if (status.bundle_ready && !augError) {
-      augSourceTagEl.className = "tag num";
-      augSourceTagEl.title = "海克斯 HUD 固定使用 aramhex-data 单源，不受装备源切换影响";
-    } else if (status.bundle_ready) {
-      augSourceTagEl.className = "tag tag-warn num";
-      augSourceTagEl.title = `aramhex-data 最近更新失败：${augError}`;
+  function renderCanvas(): void {
+    canvasEl.dataset.stage = stage;
+    canvasEl.classList.toggle("no-side", stage === "hex" && !sideVisible);
+    if (stage === "overview") {
+      canvasEl.innerHTML = renderOverviewCanvas();
+    } else if (stage === "champ") {
+      canvasEl.innerHTML = renderChampCanvas();
+    } else if (stage === "hex") {
+      canvasEl.innerHTML = renderHexCanvas();
+    } else if (stage === "build") {
+      canvasEl.innerHTML = renderBuildCanvas();
     } else {
-      augSourceTagEl.className = "tag tag-warn num";
-      augSourceTagEl.title = augError
-        ? `aramhex-data 同步失败：${augError}`
-        : "aramhex-data 正在同步";
+      canvasEl.innerHTML = renderDataCanvas();
+      renderCompareBody();
+      renderThemes();
     }
   }
 
   function renderThemes(): void {
-    themeRowEl.innerHTML = THEMES.map((item) => {
+    const row = canvasEl.querySelector<HTMLDivElement>("#theme-row");
+    if (!row) return;
+    row.innerHTML = THEMES.map((item) => {
       const active = currentTheme === item.id;
       return `
-        <button type="button" class="theme-chip" data-theme-id="${item.id}" style="--swatch:${item.swatch};" aria-pressed="${String(active)}">
-          <span class="theme-swatch"></span>
-          <span>${esc(item.label)}</span>
-          ${active ? '<span class="theme-active-tag">使用中</span>' : ""}
-        </button>
+        <button
+          type="button"
+          class="theme-dot theme-dot--${item.id}"
+          data-theme-id="${item.id}"
+          title="${esc(item.label)}"
+          aria-label="${esc(item.label)}"
+          aria-pressed="${String(active)}"
+        ></button>
       `;
     }).join("");
   }
 
-  function renderAiOverview(): void {
-    for (const sw of [swAiEnabled, swAiModalEnabled]) {
-      sw.setAttribute("aria-checked", String(draft.enabled));
-    }
+  function aiState(): {
+    enabled: boolean;
+    label: string;
+    title: string;
+  } {
     const profile = currentProfile();
-    if (!profile) {
-      aiDotEl.className = "dot dot-warn";
-      aiStateLabelEl.textContent = "未配置";
-      aiProtoLabelEl.textContent = "";
-      aiModelLabelEl.textContent = "未填写 AI 配置";
-      aiModelLabelEl.title = "未填写 AI 配置";
-      return;
-    }
-    aiProtoLabelEl.textContent = profile.protocol;
+    const configured = Boolean(profile && profile.base_url.trim() && profile.model.trim());
+    let title: string;
     if (!draft.enabled) {
-      aiDotEl.className = "dot";
-      aiStateLabelEl.textContent = "已关闭";
-      aiModelLabelEl.textContent = "仍显示本地胜率推荐";
-      aiModelLabelEl.title = "AI 已关闭，海克斯 HUD 底栏仍显示本地胜率推荐";
-      return;
+      title = "AI 建议已关闭，海克斯 HUD 仍显示本地胜率推荐；点击开启";
+    } else if (!profile) {
+      title = "AI 建议已开启，但尚未配置任何档案";
+    } else if (!configured) {
+      title = "AI 建议已开启，但当前配置未填写完整，海克斯 HUD 会自动退回本地推荐";
+    } else {
+      title = `AI 建议已开启 · ${profile.protocol} · ${profile.model}`;
     }
-    if (!profile.base_url.trim()) {
-      aiDotEl.className = "dot dot-warn";
-      aiStateLabelEl.textContent = "未配置";
-      aiModelLabelEl.textContent = "未填写接口地址";
-      aiModelLabelEl.title = "未填写接口地址";
-      return;
-    }
-    if (!profile.model.trim()) {
-      aiDotEl.className = "dot dot-warn";
-      aiStateLabelEl.textContent = "未配置";
-      aiModelLabelEl.textContent = "未填写模型";
-      aiModelLabelEl.title = "未填写模型";
-      return;
-    }
-    aiDotEl.className = "dot dot-ok";
-    aiStateLabelEl.textContent = "已启用";
-    aiModelLabelEl.textContent = profile.model;
-    aiModelLabelEl.title = profile.model;
+    return {
+      enabled: draft.enabled,
+      label: draft.enabled ? "已开启" : "已关闭",
+      title,
+    };
   }
 
-  function renderHudControls(): void {
-    swCardHud.setAttribute("aria-checked", String(hudState.card_hud_enabled));
-    swItemHud.setAttribute("aria-checked", String(hudState.item_hud_enabled));
-    swItemAlways.setAttribute("aria-checked", String(hudState.item_hud_always_show));
-    swItemAlways.disabled = !hudState.item_hud_enabled;
-    alwaysRowEl.dataset.active = String(
-      hudState.item_hud_enabled && hudState.item_hud_always_show,
-    );
-    segSourceEl.querySelectorAll<HTMLButtonElement>("[data-source]").forEach((btn) => {
-      const active = btn.dataset.source === hudState.item_source;
-      btn.setAttribute("aria-pressed", String(active));
-    });
-    segModeEl.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
-      const active = btn.dataset.mode === hudState.item_hud_mode;
-      btn.setAttribute("aria-pressed", String(active));
-    });
-    sourceNoteEl.textContent =
-      hudState.item_source === "aramhex"
-        ? "前 5% 高分段 · 核心 ≤3 套 · 场次 < 3000 标「低样本」"
-        : "全分段 · 核心 ≤5 套 · 占比 < 2% 标「低占比」";
+  function switchHtml(
+    action: string,
+    checked: boolean,
+    title: string,
+    gold: boolean,
+    disabled: boolean,
+  ): string {
+    return `<button type="button" role="switch" aria-checked="${String(checked)}" aria-label="${esc(title)}" title="${esc(title)}" class="sw${gold ? " gold" : ""}" data-action="${action}"${disabled ? " disabled" : ""}></button>`;
   }
 
-  function renderSources(): void {
-    syncTimeEl.textContent = `上次检查 ${lastCheckedAt}`;
-    checkSyncBtn.disabled = syncBusy;
-    checkSyncBtn.textContent = syncBusy ? "检查中…" : "检查更新";
+  function renderInspector(): void {
+    const busy = saveBusy || testBusy;
+    let id = "02";
+    let title = "海克斯推荐";
+    let desc = "选择界面卡片上方悬浮 · 纯展示穿透只读 · 超时自动回退本地胜率";
+    let right = "";
 
-    const aramError = status.bundle_error?.trim() ?? "";
-    const tencentError = status.tencent_error?.trim() ?? "";
-    aramCardEl.dataset.hasErr = "false";
-    qqCardEl.dataset.hasErr = "false";
-    aramPopEl.textContent = "";
-    qqPopEl.textContent = "";
-    aramTagEl.title = "";
-    qqTagEl.title = "";
-
-    if (status.bundle_ready) {
-      const meta = `v${status.patch ?? "-"} · ${formatNumber(
-        status.hero_count,
-      )}英雄 / ${formatNumber(status.augment_count)}海克斯`;
-      aramMetaEl.textContent = meta;
-      aramMetaEl.title = meta;
-      if (aramError) {
-        aramDotEl.className = "dot dot-warn";
-        aramTagEl.className = "tag tag-warn";
-        aramTagEl.textContent = "最近更新失败";
-        aramTagEl.title = aramError;
-        aramCardEl.dataset.hasErr = "true";
-        aramPopEl.textContent = aramError;
-      } else {
-        aramDotEl.className = "dot dot-ok";
-        aramTagEl.className = "tag tag-ok";
-        aramTagEl.textContent = "已就绪";
-      }
-    } else if (aramError) {
-      aramDotEl.className = "dot dot-err";
-      aramTagEl.className = "tag tag-err";
-      aramTagEl.textContent = "同步失败";
-      aramTagEl.title = aramError;
-      aramMetaEl.textContent = aramError;
-      aramMetaEl.title = aramError;
-      aramCardEl.dataset.hasErr = "true";
-      aramPopEl.textContent = aramError;
+    if (stage === "data") {
+      id = "DATA";
+      title = "数据来源与对比";
+      desc = "启动及每 6 小时静默检查更新 · 三套 HUD 共享同一份缓存";
+      right = `
+        <button type="button" class="btn-sub" data-action="open-cache">打开缓存目录</button>
+        <button type="button" class="btn-primary" data-action="check-sync"${syncBusy ? " disabled" : ""}>${syncBusy ? "↻ 更新中…" : "↻ 立即更新数据"}</button>`;
+    } else if (stage === "hex" && selected === "hex-side") {
+      id = "02-S";
+      title = "套路 & 排行同屏侧栏（穿透只读 · 第一期示意预览）";
+      desc = "不可点击 · 识别出当前符文后自动高亮命中套路与排行位置";
+      right = `
+        <div class="ins-opt"><span>模块开关</span>${switchHtml("toggle-card", hudState.card_hud_enabled, "显示或隐藏海克斯推荐面板", false, false)}</div>
+        <div class="ins-opt"><span>侧栏开关</span>${switchHtml("toggle-side", sideVisible, "在舞台中显示或隐藏套路排行侧栏", true, false)}</div>
+        <button type="button" class="btn-primary" data-action="preview-hex">预览此侧栏</button>`;
+    } else if (selected === "champ") {
+      id = "01";
+      title = "英雄推荐";
+      desc = "选英雄阶段贴靠客户端左侧 · 当前英雄 + Top 3 符文预告 + 备选 Top 5";
+      right = `
+        <div class="ins-opt"><span>模块开关</span>${switchHtml("toggle-champ", hudState.champ_select_hud_enabled, "显示或隐藏英雄推荐面板", false, false)}</div>
+        <button type="button" class="btn-primary" data-action="preview-champ">预览此悬浮窗</button>`;
+    } else if (selected === "build") {
+      id = "03";
+      title = "出装推荐";
+      desc = "局内商店右侧悬浮 · 纯展示穿透只读 · 当前方案随商店自动浮现";
+      right = `
+        <div class="ins-opt"><span>模块开关</span>${switchHtml("toggle-item", hudState.item_hud_enabled, "显示或隐藏出装推荐面板", false, false)}</div>
+        <div class="ins-opt"><span>常显</span>${switchHtml("toggle-always", hudState.item_hud_always_show, "始终显示出装 HUD", false, !hudState.item_hud_enabled)}</div>
+        <button type="button" class="btn-sub" data-action="toggle-mode">${hudState.item_hud_mode === "full" ? "完整 · 5 套" : "紧凑 · 3 套"} ⇅</button>
+        <button type="button" class="btn-primary" data-action="preview-item">预览此悬浮窗</button>`;
     } else {
-      aramDotEl.className = "dot dot-accent";
-      aramTagEl.className = "tag tag-accent";
-      aramTagEl.textContent = "同步中";
-      aramMetaEl.textContent = "正在获取最新大数据…";
-      aramMetaEl.title = "正在获取最新大数据…";
+      const ai = aiState();
+      right = `
+        <div class="ins-opt"><span>模块开关</span>${switchHtml("toggle-card", hudState.card_hud_enabled, "显示或隐藏海克斯推荐面板", false, false)}</div>
+        <div class="ins-opt"><span>AI 分析</span>${switchHtml("toggle-ai", ai.enabled, ai.title, true, busy)}<span class="ins-ai-label${ai.enabled ? " on" : ""}">${ai.label}</span></div>
+        <button type="button" class="btn-primary" data-action="preview-hex">预览此悬浮窗</button>`;
     }
 
-    if (status.tencent_ready) {
-      const meta = `${status.tencent_date ? `${status.tencent_date} · ` : ""}${formatNumber(
-        status.tencent_hero_count,
-      )}英雄`;
-      qqMetaEl.textContent = meta;
-      qqMetaEl.title = meta;
-      if (tencentError) {
-        qqDotEl.className = "dot dot-warn";
-        qqTagEl.className = "tag tag-warn";
-        qqTagEl.textContent = "最近更新失败";
-        qqTagEl.title = tencentError;
-        qqCardEl.dataset.hasErr = "true";
-        qqPopEl.textContent = tencentError;
-      } else {
-        qqDotEl.className = "dot dot-ok";
-        qqTagEl.className = "tag tag-ok";
-        qqTagEl.textContent = "已就绪";
-      }
-    } else if (tencentError) {
-      qqDotEl.className = "dot dot-err";
-      qqTagEl.className = "tag tag-err";
-      qqTagEl.textContent = "同步失败";
-      qqTagEl.title = tencentError;
-      qqMetaEl.textContent = tencentError;
-      qqMetaEl.title = tencentError;
-      qqCardEl.dataset.hasErr = "true";
-      qqPopEl.textContent = tencentError;
-    } else {
-      qqDotEl.className = "dot";
-      qqTagEl.className = "tag";
-      qqTagEl.textContent = "尚未同步";
-      qqMetaEl.textContent = "尚未同步";
-      qqMetaEl.title = "尚未同步";
-    }
+    inspectorEl.innerHTML = `
+      <div class="ins-left">
+        <span class="ins-id">${esc(id)}</span>
+        <div>
+          <div class="ins-title">${esc(title)}</div>
+          <div class="ins-desc">${esc(desc)}</div>
+        </div>
+      </div>
+      <div class="ins-right">${right}</div>`;
+  }
 
-    if (syncBusy) {
-      for (const [dot, tag, card] of [
-        [aramDotEl, aramTagEl, aramCardEl],
-        [qqDotEl, qqTagEl, qqCardEl],
-      ] as const) {
-        dot.className = "dot dot-accent";
-        tag.className = "tag tag-accent";
-        tag.textContent = "同步中";
-        tag.title = "";
-        card.dataset.hasErr = "false";
-      }
-    }
+  function updateAiButtons(): void {
+    saveAiBtn.disabled = saveBusy || testBusy;
+    testAiBtn.disabled = saveBusy || testBusy;
+    saveAiBtn.textContent = saveBusy ? "保存中…" : "保存";
+    testAiBtn.textContent = testBusy ? "测试中…" : "测试连接";
+    const insAiBtn = inspectorEl.querySelector<HTMLButtonElement>('[data-action="toggle-ai"]');
+    if (insAiBtn) insAiBtn.disabled = saveBusy || testBusy;
+  }
+
+  function renderAiOverview(): void {
+    swAiModalEnabled.setAttribute("aria-checked", String(draft.enabled));
+    renderInspector();
+    updateAiButtons();
   }
 
   function renderAll(): void {
+    renderStageTabs();
     renderMasterAndStatus();
-    renderThemes();
     renderHudControls();
-    renderAiOverview();
-    renderSources();
+    renderCanvas();
+    renderInspector();
+    updateAiButtons();
+  }
+
+  function switchStage(next: Stage): void {
+    stage = next;
+    if (next === "overview") {
+      if (selected !== "champ" && selected !== "hex" && selected !== "build") {
+        selected = "hex";
+      }
+    } else if (next === "hex") {
+      selected = "hex-side";
+    } else {
+      selected = next;
+    }
+    renderStageTabs();
+    renderCanvas();
+    renderInspector();
+    if (next === "data") ensureCompareLoaded();
   }
 
   function closeModelDropdown(): void {
@@ -915,15 +1400,15 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     }
   }
 
-  function updateAiButtons(): void {
-    saveAiBtn.disabled = saveBusy || testBusy;
-    testAiBtn.disabled = saveBusy || testBusy;
-    saveAiBtn.textContent = saveBusy ? "保存中…" : "保存";
-    testAiBtn.textContent = testBusy ? "测试中…" : "测试连接";
-  }
-
   function syncAiForm(): void {
     renderAiOverview();
+    aiProfileEl.innerHTML = draft.profiles
+      .map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`)
+      .join("");
+    aiProfileEl.value = draft.active_profile;
+    aiProfileNoteEl.textContent = `共 ${draft.profiles.length} 个配置 · 切换后保存即启用当前配置`;
+    aiProfileEl.disabled = draft.profiles.length === 0;
+
     const profile = currentProfile();
     const inputs = [aiProtocolEl, aiEffortEl, aiUrlEl, aiKeyEl, aiModelEl];
     for (const el of inputs) el.disabled = !profile;
@@ -966,189 +1451,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     if (aiModalOpen) syncAiForm();
   }
 
-  function renderCompareColumn(
-    source: ItemDataSource,
-    payload: ItemHudPayload | null,
-  ): string {
-    const isTencent = source === "tencent";
-    const fallbackTitle = isTencent ? "腾讯国服 · 全分段" : "aramhex-data · 前5%";
-    const criteria = isTencent ? "占比 < 2% 标低占比" : "场次 < 3000 标低样本";
-    const title = payload ? `${payload.source_label} · ${payload.band_label}` : fallbackTitle;
-    const meta = payload?.data_date
-      ? `${payload.data_date} · ${criteria}`
-      : criteria;
-    const head = `
-      <div class="dual-col-head">
-        <div class="dual-col-title">${esc(title)}</div>
-        <div class="dual-col-meta num">${esc(meta)}</div>
-      </div>
-    `;
-    if (!payload) {
-      return `<div class="dual-col">${head}<div class="dual-scroll dual-empty-state"><span class="tag">暂无数据</span></div></div>`;
-    }
-    if (payload.syncing) {
-      return `<div class="dual-col">${head}<div class="dual-scroll dual-empty-state"><span class="tag tag-accent">同步中</span><div>正在补全该英雄数据…</div></div></div>`;
-    }
-    const flagsOf = (item: { low_sample: boolean; low_share: boolean }): string => {
-      const flags: string[] = [];
-      if (item.low_sample) flags.push('<span class="tag tag-warn">低样本</span>');
-      if (item.low_share) flags.push('<span class="tag tag-warn">低占比</span>');
-      return flags.join("");
-    };
-    const cores = payload.cores.length
-      ? payload.cores
-          .slice(0, 5)
-          .map((core: ItemHudCoreRow) => {
-            const names = core.items.join(" › ");
-            return `
-              <div class="route-item">
-                <div class="route-names ellipsis" title="${esc(names)}"><span class="rank-num num">${core.rank}.</span>${esc(names)}</div>
-                <div class="route-meta num">
-                  <span>胜率 <strong class="wr">${pct(core.win_rate, 1)}</strong> · ${esc(secondaryMetric(core))}</span>
-                  ${flagsOf(core)}
-                </div>
-              </div>
-            `;
-          })
-          .join("")
-      : '<div class="dual-empty-line">暂无核心路线</div>';
-    const top10 = payload.top10.length
-      ? payload.top10
-          .slice(0, 10)
-          .map((item: ItemHudTopItem) => `
-            <div class="gear-row">
-              <span class="gear-rank">${String(item.rank).padStart(2, "0")}</span>
-              <span class="gear-name ellipsis" title="${esc(item.name)}">${esc(item.name)}</span>
-              <span class="gear-stats num">
-                <span class="wr">${pct(item.win_rate, 1)}</span>
-                <span class="gear-sub">${esc(secondaryMetric(item))}</span>
-                ${flagsOf(item)}
-              </span>
-            </div>
-          `)
-          .join("")
-      : '<div class="dual-empty-line">暂无单件数据</div>';
-    return `
-      <div class="dual-col">
-        ${head}
-        <div class="dual-scroll">
-          <div>
-            <div class="dual-sec">核心路线</div>
-            ${cores}
-          </div>
-          <div>
-            <div class="dual-sec">单件 Top 10</div>
-            ${top10}
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderCompare(): void {
-    if (compareLoading) {
-      dualHeroTagEl.textContent = "加载中…";
-      dualHeroTagEl.title = "";
-      const skel = `
-        <div class="dual-col">
-          <div class="dual-col-head">
-            <div class="dual-col-title">加载中…</div>
-            <div class="dual-col-meta">正在读取装备数据</div>
-          </div>
-          <div class="dual-scroll">
-            <div class="skel" style="width:40%;"></div>
-            <div class="skel" style="height:40px;"></div>
-            <div class="skel" style="height:40px;"></div>
-            <div class="skel" style="height:26px;"></div>
-            <div class="skel" style="height:26px;"></div>
-          </div>
-        </div>
-      `;
-      dualGridEl.innerHTML = skel + skel;
-      return;
-    }
-    if (compareError) {
-      dualHeroTagEl.textContent = "加载失败";
-      dualHeroTagEl.title = compareError;
-      dualGridEl.innerHTML = `
-        <div class="dual-center">
-          <span class="tag tag-err">加载失败</span>
-          <div class="dual-center-title">无法读取双源对照数据</div>
-          <div class="dual-center-desc">${esc(compareError)}</div>
-          <button type="button" class="btn btn-primary" data-dual-retry>重试</button>
-        </div>
-      `;
-      dualGridEl
-        .querySelector<HTMLButtonElement>("[data-dual-retry]")
-        ?.addEventListener("click", () => {
-          void loadCompare();
-        });
-      return;
-    }
-    if (!compareView || !compareView.hero_name) {
-      dualHeroTagEl.textContent = "暂无最近对局英雄";
-      dualHeroTagEl.title = "";
-      dualGridEl.innerHTML = `
-        <div class="dual-center">
-          <div class="dual-center-title">暂无最近对局英雄</div>
-          <div class="dual-center-desc">进入一局 ARAM 对局并识别到英雄后，这里将展示该英雄的双源装备对照。</div>
-          <button type="button" class="btn btn-primary" data-dual-close>关闭</button>
-        </div>
-      `;
-      dualGridEl
-        .querySelector<HTMLButtonElement>("[data-dual-close]")
-        ?.addEventListener("click", closeCompare);
-      return;
-    }
-    dualHeroTagEl.textContent = `最近一局：${compareView.hero_name}`;
-    dualHeroTagEl.title = dualHeroTagEl.textContent;
-    dualGridEl.innerHTML =
-      renderCompareColumn("aramhex", compareView.aramhex) +
-      renderCompareColumn("tencent", compareView.tencent);
-  }
-
-  async function loadCompare(): Promise<void> {
-    compareLoading = true;
-    compareError = null;
-    compareView = null;
-    compareReqId += 1;
-    const reqId = compareReqId;
-    renderCompare();
-    try {
-      const view = await api.getItemComparison();
-      if (reqId !== compareReqId || !compareOpen) return;
-      compareView = view;
-    } catch (error) {
-      if (reqId !== compareReqId || !compareOpen) return;
-      compareError = messageOf(error);
-    } finally {
-      if (reqId === compareReqId) {
-        compareLoading = false;
-        if (compareOpen) renderCompare();
-      }
-    }
-  }
-
-  function openCompare(): void {
-    if (compareOpen) return;
-    lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    compareOpen = true;
-    dualModalEl.classList.add("open");
-    mainEl.inert = true;
-    closeDualBtn.focus();
-    void loadCompare();
-  }
-
-  function closeCompare(): void {
-    if (!compareOpen) return;
-    compareOpen = false;
-    compareReqId += 1;
-    dualModalEl.classList.remove("open");
-    mainEl.inert = false;
-    if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
-    lastFocus = null;
-  }
-
   function openAiModal(): void {
     if (aiModalOpen) return;
     lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1179,6 +1481,22 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
   async function toggleAiEnabled(): Promise<void> {
     if (saveBusy || testBusy) return;
+    if (!draft.enabled) {
+      const profile = currentProfile();
+      if (!profile || !profile.model.trim()) {
+        openAiModal();
+        draft.enabled = true;
+        renderAiOverview();
+        updateAiButtons();
+        setTestBox(
+          profile
+            ? `当前配置「${profile.name}」缺少 model，请补全或切换到已配置的档案后点击「保存」。`
+            : "尚未配置 AI 档案，请填写后点击「保存」。",
+          "err",
+        );
+        return;
+      }
+    }
     const prev = draft.enabled;
     draft.enabled = !prev;
     saveBusy = true;
@@ -1278,23 +1596,304 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   }
 
   async function applyHudToggle(
-    key: "card_hud_enabled" | "item_hud_enabled" | "item_hud_always_show",
+    key:
+      | "card_hud_enabled"
+      | "item_hud_enabled"
+      | "item_hud_always_show"
+      | "champ_select_hud_enabled",
     run: (enabled: boolean) => Promise<void>,
     messages: [string, string],
   ): Promise<void> {
     const prev = hudState[key];
     const next = !prev;
     hudState[key] = next;
-    renderHudControls();
+    renderAll();
     try {
       await run(next);
       showFeedback(next ? messages[0] : messages[1], next ? "ok" : "info");
     } catch (error) {
       hudState[key] = prev;
-      renderHudControls();
+      renderAll();
       showFeedback(messageOf(error), "err");
     }
   }
+
+  async function toggleItemMode(): Promise<void> {
+    const next: ItemHudMode = hudState.item_hud_mode === "full" ? "compact" : "full";
+    const prev = hudState.item_hud_mode;
+    hudState.item_hud_mode = next;
+    renderAll();
+    try {
+      await api.setItemHudMode(next);
+      showFeedback(`已切换${next === "full" ? "完整 · 5 套" : "紧凑 · 3 套"}`, "ok");
+    } catch (error) {
+      hudState.item_hud_mode = prev;
+      renderAll();
+      showFeedback(messageOf(error), "err");
+    }
+  }
+
+  async function applyGlobalSource(next: ItemDataSource): Promise<void> {
+    if (
+      hudState.item_source === next &&
+      hudState.card_source === next &&
+      hudState.champ_select_source === next
+    ) {
+      return;
+    }
+    const prev = {
+      item_source: hudState.item_source,
+      card_source: hudState.card_source,
+      champ_select_source: hudState.champ_select_source,
+    };
+    hudState.item_source = next;
+    hudState.card_source = next;
+    hudState.champ_select_source = next;
+    renderAll();
+    try {
+      await api.setItemSource(next);
+      await api.setCardSource(next);
+      await api.setChampSelectSource(next);
+      showFeedback(`三套 HUD 已统一为 ${sourceLabel(next)}`, "ok");
+    } catch (error) {
+      try {
+        settingsView = await api.getSettings();
+        hudState = hudStateFromView(settingsView);
+      } catch {
+        hudState = { ...hudState, ...prev };
+      }
+      renderAll();
+      showFeedback(messageOf(error), "err");
+    }
+  }
+
+  async function chooseTheme(next: ProjectTheme): Promise<void> {
+    if (next === currentTheme) return;
+    currentTheme = next;
+    applyTheme(next);
+    renderThemes();
+    try {
+      await api.setHudTheme(next);
+      const label = THEMES.find((item) => item.id === next)?.label ?? next;
+      showFeedback(`已切换 ${label}`, "ok");
+    } catch (error) {
+      showFeedback(`主题已切换，但同步到 HUD 失败：${messageOf(error)}`, "warn");
+    }
+  }
+
+  async function openCacheDir(): Promise<void> {
+    const path = status.portable_root || boot.portable_root;
+    if (!path) {
+      showFeedback("未获取到缓存目录", "warn");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(path);
+      showFeedback(`已复制缓存目录：${path}`, "ok", "可粘贴到资源管理器地址栏打开");
+    } catch {
+      showFeedback(`缓存目录：${path}`, "info");
+    }
+  }
+
+  async function runCheckSync(): Promise<void> {
+    if (syncBusy) return;
+    syncBusy = true;
+    renderAll();
+    showFeedback("正在检查更新…");
+    try {
+      const res = await api.checkSyncData(true);
+      status = res.status;
+      watcher = res.status.watcher;
+      lastCheckedAt = nowShortDateTime();
+      const err = res.status.tencent_error?.trim();
+      if (err) {
+        showFeedback("检查完成，腾讯更新失败，已保留缓存", "warn", res.message);
+      } else {
+        showFeedback(
+          res.updated ? "数据已更新" : "数据已是最新",
+          res.updated ? "ok" : "info",
+          res.message,
+        );
+      }
+    } catch (error) {
+      showFeedback(messageOf(error), "err");
+    } finally {
+      syncBusy = false;
+      renderAll();
+    }
+  }
+
+  function previewChamp(): void {
+    void api
+      .previewChampSelectHud()
+      .then(() => {
+        showFeedback(
+          `正在预览选人 HUD（${sourceLabel(hudState.champ_select_source)}）`,
+        );
+      })
+      .catch((error) => {
+        showFeedback(messageOf(error), "err");
+      });
+  }
+
+  function previewHex(): void {
+    void api
+      .previewHud()
+      .then(() => {
+        showFeedback("正在预览海克斯 HUD");
+      })
+      .catch((error) => {
+        showFeedback(messageOf(error), "err");
+      });
+  }
+
+  function previewItem(): void {
+    void api
+      .previewItemHud()
+      .then(() => {
+        showFeedback(
+          `正在预览装备 HUD（${hudState.item_source === "aramhex" ? "aramhex" : "腾讯"} · ${hudState.item_hud_mode === "full" ? "完整" : "紧凑"}）`,
+        );
+      })
+      .catch((error) => {
+        showFeedback(messageOf(error), "err");
+      });
+  }
+
+  function handleSharedAction(action: string): void {
+    switch (action) {
+      case "open-cache":
+        void openCacheDir();
+        break;
+      case "check-sync":
+        void runCheckSync();
+        break;
+      case "cmp-refresh":
+        void loadCompare();
+        break;
+      default:
+        break;
+    }
+  }
+
+  stageTabsEl.addEventListener("click", (event) => {
+    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-stage]");
+    const next = btn?.dataset.stage;
+    if (
+      next !== "overview" &&
+      next !== "champ" &&
+      next !== "hex" &&
+      next !== "build" &&
+      next !== "data"
+    ) {
+      return;
+    }
+    switchStage(next);
+  });
+
+  canvasEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const jump = target.closest<HTMLElement>("[data-jump]");
+    if (jump?.dataset.jump === "hex") {
+      switchStage("hex");
+      return;
+    }
+    const sel = target.closest<HTMLElement>("[data-sel]");
+    if (sel?.dataset.sel) {
+      selected = sel.dataset.sel as Selected;
+      renderCanvas();
+      renderInspector();
+      return;
+    }
+    const src = target.closest<HTMLElement>("[data-src]");
+    if (src?.dataset.src === "aramhex" || src?.dataset.src === "tencent") {
+      void applyGlobalSource(src.dataset.src);
+      return;
+    }
+    const themeBtn = target.closest<HTMLButtonElement>("[data-theme-id]");
+    const nextTheme = themeBtn?.dataset.themeId;
+    if (nextTheme === "eclipse" || nextTheme === "pyre" || nextTheme === "frost") {
+      void chooseTheme(nextTheme);
+      return;
+    }
+    const actionEl = target.closest<HTMLButtonElement>("[data-action]");
+    if (actionEl?.dataset.action) {
+      handleSharedAction(actionEl.dataset.action);
+    }
+  });
+
+  canvasEl.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const target = event.target as HTMLElement;
+    if (target.matches("[data-sel], [data-src]")) {
+      event.preventDefault();
+      target.click();
+    }
+  });
+
+  inspectorEl.addEventListener("click", (event) => {
+    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-action]");
+    if (!btn?.dataset.action) return;
+    switch (btn.dataset.action) {
+      case "toggle-champ":
+        void applyHudToggle("champ_select_hud_enabled", api.setChampSelectHudEnabled, [
+          "选人 HUD 已启用",
+          "选人 HUD 已关闭",
+        ]);
+        break;
+      case "toggle-card":
+        void applyHudToggle("card_hud_enabled", api.setCardHudEnabled, [
+          "海克斯 HUD 已显示",
+          "海克斯 HUD 已隐藏",
+        ]);
+        break;
+      case "toggle-item":
+        void applyHudToggle("item_hud_enabled", api.setItemHudEnabled, [
+          "装备 HUD 已显示",
+          "装备 HUD 已隐藏",
+        ]);
+        break;
+      case "toggle-always":
+        if (!hudState.item_hud_enabled) break;
+        void applyHudToggle("item_hud_always_show", api.setItemHudAlwaysShow, [
+          "已开启始终显示装备 HUD",
+          "已恢复商店自动显示",
+        ]);
+        break;
+      case "toggle-mode":
+        void toggleItemMode();
+        break;
+      case "toggle-side":
+        sideVisible = !sideVisible;
+        renderCanvas();
+        renderInspector();
+        showFeedback(
+          sideVisible ? "已显示套路 & 排行侧栏" : "已隐藏套路 & 排行侧栏",
+          sideVisible ? "ok" : "info",
+        );
+        break;
+      case "toggle-ai":
+        void toggleAiEnabled();
+        break;
+      case "preview-champ":
+        previewChamp();
+        break;
+      case "preview-hex":
+        previewHex();
+        break;
+      case "preview-item":
+        previewItem();
+        break;
+      case "open-cache":
+        void openCacheDir();
+        break;
+      case "check-sync":
+        void runCheckSync();
+        break;
+      default:
+        break;
+    }
+  });
 
   winMinBtn.addEventListener("click", () => {
     void api.minimizeMainWindow().catch((error) => {
@@ -1326,28 +1925,11 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     }
   });
 
-  swCardHud.addEventListener("click", () => {
-    void applyHudToggle("card_hud_enabled", api.setCardHudEnabled, [
-      "海克斯 HUD 已显示",
-      "海克斯 HUD 已隐藏",
-    ]);
-  });
-
-  previewHudBtn.addEventListener("click", async () => {
-    try {
-      await api.previewHud();
-      showFeedback("正在预览海克斯 HUD");
-    } catch (error) {
-      showFeedback(messageOf(error), "err");
-    }
-  });
-
-  swAiEnabled.addEventListener("click", () => {
-    void toggleAiEnabled();
-  });
-
   swAiModalEnabled.addEventListener("click", () => {
-    void toggleAiEnabled();
+    if (saveBusy || testBusy) return;
+    draft.enabled = !draft.enabled;
+    renderAiOverview();
+    updateAiButtons();
   });
 
   openAiBtn.addEventListener("click", openAiModal);
@@ -1358,121 +1940,13 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     if (event.target === aiModalEl) closeAiModal();
   });
 
-  swItemHud.addEventListener("click", () => {
-    void applyHudToggle("item_hud_enabled", api.setItemHudEnabled, [
-      "装备 HUD 已显示",
-      "装备 HUD 已隐藏",
-    ]);
-  });
-
-  swItemAlways.addEventListener("click", () => {
-    if (!hudState.item_hud_enabled) return;
-    void applyHudToggle("item_hud_always_show", api.setItemHudAlwaysShow, [
-      "已开启始终显示装备 HUD",
-      "已恢复商店自动显示",
-    ]);
-  });
-
-  segSourceEl.addEventListener("click", async (event) => {
-    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-source]");
-    const next = btn?.dataset.source;
-    if (next !== "aramhex" && next !== "tencent") return;
-    if (next === hudState.item_source) return;
-    const prev = hudState.item_source;
-    hudState.item_source = next;
-    renderHudControls();
-    try {
-      await api.setItemSource(next);
-      showFeedback(`已切换 ${next === "aramhex" ? "aramhex-data" : "腾讯国服"}`, "ok");
-    } catch (error) {
-      hudState.item_source = prev;
-      renderHudControls();
-      showFeedback(messageOf(error), "err");
-    }
-  });
-
-  segModeEl.addEventListener("click", async (event) => {
-    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-mode]");
-    const next = btn?.dataset.mode;
-    if (next !== "full" && next !== "compact") return;
-    if (next === hudState.item_hud_mode) return;
-    const prev = hudState.item_hud_mode;
-    hudState.item_hud_mode = next;
-    renderHudControls();
-    try {
-      await api.setItemHudMode(next);
-      showFeedback(`已切换${next === "full" ? "完整 · 5套" : "紧凑 · 3套"}`, "ok");
-    } catch (error) {
-      hudState.item_hud_mode = prev;
-      renderHudControls();
-      showFeedback(messageOf(error), "err");
-    }
-  });
-
-  openCompareBtn.addEventListener("click", openCompare);
-  closeDualBtn.addEventListener("click", closeCompare);
-  dualModalEl.addEventListener("click", (event) => {
-    if (event.target === dualModalEl) closeCompare();
-  });
-
-  previewItemHudBtn.addEventListener("click", async () => {
-    try {
-      await api.previewItemHud();
-      showFeedback(
-        `正在预览装备 HUD（${
-          hudState.item_source === "aramhex" ? "aramhex" : "腾讯"
-        } · ${hudState.item_hud_mode === "full" ? "完整" : "紧凑"}）`,
-      );
-    } catch (error) {
-      showFeedback(messageOf(error), "err");
-    }
-  });
-
-  checkSyncBtn.addEventListener("click", async () => {
-    if (syncBusy) return;
-    syncBusy = true;
-    renderSources();
-    showFeedback("正在检查更新…");
-    try {
-      const res = await api.checkSyncData(true);
-      status = res.status;
-      watcher = res.status.watcher;
-      lastCheckedAt = nowShortDateTime();
-      renderMasterAndStatus();
-      renderSources();
-      const err = res.status.tencent_error?.trim();
-      if (err) {
-        showFeedback("检查完成，腾讯更新失败，已保留缓存", "warn", res.message);
-      } else {
-        showFeedback(
-          res.updated ? "数据已更新" : "数据已是最新",
-          res.updated ? "ok" : "info",
-          res.message,
-        );
-      }
-    } catch (error) {
-      showFeedback(messageOf(error), "err");
-    } finally {
-      syncBusy = false;
-      renderSources();
-    }
-  });
-
-  themeRowEl.addEventListener("click", async (event) => {
-    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-theme-id]");
-    const next = btn?.dataset.themeId;
-    if (next !== "eclipse" && next !== "pyre" && next !== "frost") return;
-    if (next === currentTheme) return;
-    currentTheme = next;
-    applyTheme(next);
-    renderThemes();
-    try {
-      await api.setHudTheme(next);
-      const label = THEMES.find((item) => item.id === next)?.label ?? next;
-      showFeedback(`已切换 ${label}`, "ok");
-    } catch (error) {
-      showFeedback(`主题已切换，但同步到 HUD 失败：${messageOf(error)}`, "warn");
-    }
+  aiProfileEl.addEventListener("change", () => {
+    if (!draft.profiles.some((item) => item.name === aiProfileEl.value)) return;
+    draft.active_profile = aiProfileEl.value;
+    closeModelDropdown();
+    showApiKey = false;
+    setTestBox(AI_TEST_IDLE, "idle");
+    syncAiForm();
   });
 
   aiProtocolEl.addEventListener("change", () => {
@@ -1576,26 +2050,19 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (!aiModalOpen && !compareOpen) return;
+    if (!aiModalOpen) return;
     if (event.key === "Escape") {
-      if (aiModalOpen && modelsDropdownOpen) {
-        event.preventDefault();
+      event.preventDefault();
+      if (modelsDropdownOpen) {
         closeModelDropdown();
-        return;
-      }
-      if (aiModalOpen) {
-        event.preventDefault();
+      } else {
         closeAiModal();
-      } else if (compareOpen) {
-        event.preventDefault();
-        closeCompare();
       }
       return;
     }
     if (event.key !== "Tab") return;
-    const modal = aiModalOpen ? aiModalEl : dualModalEl;
     const focusables = Array.from(
-      modal.querySelectorAll<HTMLElement>(
+      aiModalEl.querySelectorAll<HTMLElement>(
         'button:not(:disabled), input:not(:disabled), select:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
       ),
     ).filter((el) => el.offsetParent !== null && !el.hidden);
@@ -1621,8 +2088,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     status = event.payload;
     watcher = event.payload.watcher;
     lastCheckedAt = nowShortDateTime();
-    renderMasterAndStatus();
-    renderSources();
+    renderAll();
   });
 
   await listen<AppNoticePayload>(eventNames.notice, (event) => {
@@ -1630,4 +2096,5 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
   });
 
   renderAll();
+  void ensureIcons(DEMO_HERO_TOKENS, DEMO_ITEM_TOKENS);
 }

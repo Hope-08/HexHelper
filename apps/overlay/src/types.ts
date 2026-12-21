@@ -34,6 +34,8 @@ export interface CandidateScore {
   top_win_rate: number;
   top_wilson: number;
   tags: TagKey[];
+  official_tier?: string | null;
+  lift?: number | null;
 }
 
 export interface FastHeroView {
@@ -70,6 +72,9 @@ export interface FastLayerPayload {
   enemies: string[];
   picked: string[];
   local_summary: LocalFallbackSummary | null;
+  source_label?: string | null;
+  band_label?: string | null;
+  data_date?: string | null;
 }
 
 export interface AdviceResponse {
@@ -147,6 +152,40 @@ export interface ItemComparisonView {
   tencent: ItemHudPayload | null;
 }
 
+export interface ChampSelectHeroView {
+  champion_id: string;
+  name: string;
+  tier: string;
+  rank: number;
+  win_rate: number;
+  games: number;
+  win_rate_delta: number;
+  is_current: boolean;
+}
+
+export interface ChampSelectAugmentView {
+  augment_id: string;
+  name: string;
+  rarity: string;
+  win_rate: number;
+  win_rate_delta: number;
+  games: number;
+  tier: string;
+  lift: number;
+}
+
+export interface ChampSelectHudPayload {
+  source: ItemDataSource;
+  source_label: string;
+  band_label: string;
+  data_date: string;
+  syncing: boolean;
+  preview: boolean;
+  current: ChampSelectHeroView | null;
+  bench: ChampSelectHeroView[];
+  augment_previews: ChampSelectAugmentView[];
+}
+
 export interface StatusView {
   bundle_ready: boolean;
   bundle_error: string | null;
@@ -217,6 +256,9 @@ export interface SettingsView {
   item_hud_enabled: boolean;
   item_hud_always_show: boolean;
   card_hud_enabled: boolean;
+  card_source: ItemDataSource;
+  champ_select_hud_enabled: boolean;
+  champ_select_source: ItemDataSource;
 }
 
 export interface ProfileInput {

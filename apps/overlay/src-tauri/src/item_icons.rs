@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -37,6 +37,9 @@ struct IconManifest {
     version: String,
     #[serde(default)]
     files: BTreeMap<String, String>,
+    /// 由 Data Dragon item.json 的 into / gold / tags 推导出的成装 ID 集合。
+    #[serde(default)]
+    completed_items: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +54,20 @@ struct DdragonItem {
     name: String,
     #[serde(default)]
     image: Option<DdragonImage>,
+    #[serde(default)]
+    into: Option<Vec<String>>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    gold: Option<DdragonGold>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DdragonGold {
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    purchasable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +110,17 @@ impl ItemIconStore {
     /// 启动后在后台检查 Data Dragon 版本并刷新映射表；不阻塞已有本地缓存的使用。
     pub async fn warm(&self) {
         let _ = self.refresh_manifest().await;
+    }
+
+    /// 返回当前 Data Dragon 映射推导出的成装 ID 集合；离线且无缓存时为空。
+    pub fn completed_item_ids(&self) -> BTreeSet<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.completed_items.clone())
+            .unwrap_or_default()
     }
 
     /// 解析并缓存请求的装备名称，返回 名称 -> PNG/JPEG Data URL。
@@ -290,8 +318,12 @@ impl ItemIconStore {
 
         let item_url = format!("{DDRAGON_CDN_BASE}/{version}/data/zh_CN/item.json");
         let items_text = fetch_text(client, &item_url).await?;
-        let files = parse_ddragon_item_names(&items_text)?;
-        Ok(IconManifest { version, files })
+        let (files, completed_items) = parse_ddragon_item_manifest(&items_text)?;
+        Ok(IconManifest {
+            version,
+            files,
+            completed_items,
+        })
     }
 }
 
@@ -346,11 +378,50 @@ async fn download_icon_bytes(
     Ok(bytes)
 }
 
-fn parse_ddragon_item_names(json: &str) -> Result<BTreeMap<String, String>, String> {
+/// 依据 Data Dragon 的 into / gold / tags 推导成装：不可再合成、非消耗/饰品、售价达标的可购买装备。
+fn is_completed_ddragon_item(id: &str, item: &DdragonItem) -> bool {
+    let Ok(numeric_id) = id.parse::<u32>() else {
+        return false;
+    };
+    // 跳过 22xxxx 等模式复制条目，只保留规范装备 ID。
+    if numeric_id >= 100_000 {
+        return false;
+    }
+    if item
+        .into
+        .as_ref()
+        .is_some_and(|upgrades| !upgrades.is_empty())
+    {
+        return false;
+    }
+    if item.tags.iter().any(|tag| {
+        matches!(
+            tag.trim(),
+            "Consumable" | "Trinket" | "Jungle" | "Lane"
+        )
+    }) {
+        return false;
+    }
+    let Some(gold) = item.gold.as_ref() else {
+        return false;
+    };
+    if gold.purchasable == Some(false) {
+        return false;
+    }
+    gold.total >= 900
+}
+
+fn parse_ddragon_item_manifest(
+    json: &str,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>), String> {
     let response: DdragonItemsResponse =
         serde_json::from_str(json).map_err(|error| format!("解析 Data Dragon 装备表失败: {error}"))?;
     let mut best: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    let mut completed_items = BTreeSet::new();
     for (id, item) in response.data {
+        if is_completed_ddragon_item(&id, &item) {
+            completed_items.insert(id.clone());
+        }
         let name = item.name.trim();
         if name.is_empty() {
             continue;
@@ -373,10 +444,12 @@ fn parse_ddragon_item_names(json: &str) -> Result<BTreeMap<String, String>, Stri
     if best.is_empty() {
         return Err("Data Dragon 装备表为空".to_string());
     }
-    Ok(best
-        .into_iter()
-        .map(|(name, (_, file))| (name, file))
-        .collect())
+    Ok((
+        best.into_iter()
+            .map(|(name, (_, file))| (name, file))
+            .collect(),
+        completed_items,
+    ))
 }
 
 fn resolve_item_filename(files: &BTreeMap<String, String>, item_name: &str) -> Option<String> {
@@ -435,6 +508,9 @@ fn load_manifest(path: &Path) -> Option<IconManifest> {
     manifest.files.retain(|name, file| {
         !name.trim().is_empty() && safe_icon_filename(file).as_deref() == Some(file.as_str())
     });
+    manifest
+        .completed_items
+        .retain(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
     if manifest.files.is_empty() {
         return None;
     }
@@ -476,20 +552,30 @@ mod tests {
         let json = r#"{
             "type": "item",
             "data": {
-                "3089": { "name": "灭世者的死亡之帽", "image": { "full": "3089.png" } },
-                "6655": { "name": "卢登的伙伴", "image": { "full": "6655.png" } },
-                "223135": { "name": "虚空之杖", "image": { "full": "223135.png" } },
-                "3135": { "name": "虚空之杖", "image": { "full": "3135.png" } },
+                "3089": { "name": "灭世者的死亡之帽", "image": { "full": "3089.png" }, "gold": { "total": 3600, "purchasable": true }, "tags": ["SpellDamage", "Magic"] },
+                "6655": { "name": "卢登的伙伴", "image": { "full": "6655.png" }, "gold": { "total": 2750, "purchasable": true }, "tags": ["SpellDamage", "Mana"] },
+                "223135": { "name": "虚空之杖", "image": { "full": "223135.png" }, "gold": { "total": 3000, "purchasable": true }, "tags": ["SpellDamage"] },
+                "3135": { "name": "虚空之杖", "image": { "full": "3135.png" }, "gold": { "total": 3000, "purchasable": true }, "tags": ["SpellDamage"] },
+                "1027": { "name": "蓝水晶", "image": { "full": "1027.png" }, "into": ["3020", "3070"], "gold": { "total": 350, "purchasable": true }, "tags": ["Mana"] },
+                "2003": { "name": "生命药水", "image": { "full": "2003.png" }, "gold": { "total": 50, "purchasable": true }, "tags": ["Consumable"] },
+                "3006": { "name": "狂战士胫甲", "image": { "full": "3006.png" }, "gold": { "total": 1100, "purchasable": true }, "tags": ["Boots", "AttackSpeed"] },
                 "bad": { "name": "坏路径", "image": { "full": "../evil.png" } },
                 "missing": { "name": "缺图" }
             }
         }"#;
-        let files = parse_ddragon_item_names(json).expect("parse ok");
+        let (files, completed) = parse_ddragon_item_manifest(json).expect("parse ok");
         assert_eq!(files.get("灭世者的死亡之帽").map(String::as_str), Some("3089.png"));
         assert_eq!(files.get("卢登的伙伴").map(String::as_str), Some("6655.png"));
         assert_eq!(files.get("虚空之杖").map(String::as_str), Some("3135.png"));
         assert!(!files.contains_key("坏路径"));
         assert!(!files.contains_key("缺图"));
+        assert!(completed.contains("3089"));
+        assert!(completed.contains("6655"));
+        assert!(completed.contains("3135"));
+        assert!(completed.contains("3006"));
+        assert!(!completed.contains("1027"));
+        assert!(!completed.contains("2003"));
+        assert!(!completed.contains("223135"));
     }
 
     #[test]
@@ -554,6 +640,10 @@ mod tests {
                 ("灭世者的死亡之帽".to_string(), "3089.png".to_string()),
                 ("坏路径".to_string(), "../evil.png".to_string()),
             ]),
+            completed_items: BTreeSet::from([
+                "3089".to_string(),
+                "bad-id".to_string(),
+            ]),
         };
         let path = dir.join(MANIFEST_FILE);
         save_manifest(&path, &manifest).unwrap();
@@ -561,6 +651,8 @@ mod tests {
         assert_eq!(loaded.version, "16.24.1");
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(loaded.files["灭世者的死亡之帽"], "3089.png");
+        assert_eq!(loaded.completed_items.len(), 1);
+        assert!(loaded.completed_items.contains("3089"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -9,20 +9,24 @@ use hexhelper_capture::{
     recognize_offer_band, recognized_from_auto, ClientArea, LayoutConfig, PixelRect,
     RecognizedSlot, XcapFrameCapturer, FINGERPRINT_REUSE_DIFF,
 };
-use hexhelper_core::{resolve_hero, ItemDataSource, KnowledgeBundle};
-use hexhelper_lol_api::{GameStateSource, LiveClientApiSource, LiveMatchContext};
+use hexhelper_core::{equip_perf_cache_key, resolve_hero, ItemDataSource, KnowledgeBundle};
+use hexhelper_lol_api::{
+    extract_game_mode, is_aram_mayhem, GameStateSource, LiveClientApiSource, LiveMatchContext,
+    ReadOnlyLcuSource,
+};
 use image::RgbaImage;
 use tauri::{AppHandle, Manager};
 
 use crate::service::{
     build_item_hud_payload, bundle_item_icon_names, check_and_sync_all, clear_item_hud,
-    emit_status_updated, ensure_ocr_engines, fetch_single_tencent_hero, hide_hud, hide_hud_immediate,
-    hide_item_hud, hide_item_hud_immediate, item_hud_icon_names, item_hud_mode_key,
-    item_source_key, position_hud_above_cards, prepare_frame_from_recognized, publish_cards_to_hud,
-    publish_item_hud, update_watcher_status, PreparedCardFrame,
+    emit_status_updated, ensure_ocr_engines, fetch_single_tencent_hero, hide_champ_select_hud,
+    hide_hud, hide_hud_immediate, hide_item_hud, hide_item_hud_immediate, item_hud_icon_names,
+    item_hud_mode_key, item_source_key, position_champ_select_hud, position_champ_select_preview,
+    position_hud_above_cards, prepare_frame_from_recognized_with_source, publish_cards_to_hud,
+    publish_champ_select_hud, publish_item_hud, update_watcher_status, PreparedCardFrame,
 };
 use crate::state::AppState;
-use crate::win32_ext::lower_current_thread_priority;
+use crate::win32_ext::{find_lcu_client_window_rect, lower_current_thread_priority};
 
 const DATA_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const DATA_RETRY_INTERVAL_SECS: u64 = 5 * 60;
@@ -55,6 +59,8 @@ const SHOP_HIDE_MISSES: u8 = 2;
 const SHOP_POLL_MS: u64 = 120;
 const CONTEXT_POLL_MS: u64 = 500;
 const CONTEXT_STALE_MS: u64 = 2500;
+/// 选人阶段只读 LCU 轮询间隔。
+const CHAMP_SELECT_POLL_MS: u64 = 1000;
 const BAND_MARGIN: f64 = 0.06;
 /// 新一组选卡替换上一组时，上一组至少稳定显示该时长才允许补记选择，避免重随误记。
 const REPLACED_OFFER_MIN_STABLE_MS: u64 = 1400;
@@ -150,6 +156,9 @@ struct WatchState {
     tencent_fetch_key: Option<String>,
     icon_hero: Option<String>,
     icons_warmed_patch: Option<String>,
+    champ_select_key: Option<String>,
+    champ_select_shown: bool,
+    champ_select_fetch_key: Option<String>,
 }
 
 impl WatchState {
@@ -179,6 +188,9 @@ impl WatchState {
             tencent_fetch_key: None,
             icon_hero: None,
             icons_warmed_patch: None,
+            champ_select_key: None,
+            champ_select_shown: false,
+            champ_select_fetch_key: None,
         }
     }
 
@@ -257,6 +269,119 @@ fn item_hud_preview_active(state: &AppState) -> bool {
 
 fn item_hud_payload_key(base_key: &str, preview_seq: u64) -> String {
     format!("{base_key}|{preview_seq}")
+}
+
+fn clear_champ_select(app: &AppHandle, state: &AppState, watch: &mut WatchState) {
+    if watch.champ_select_shown || watch.champ_select_key.is_some() {
+        hide_champ_select_hud(app);
+    }
+    let _ = state;
+    watch.champ_select_key = None;
+    watch.champ_select_shown = false;
+    watch.champ_select_fetch_key = None;
+}
+
+async fn poll_champ_select(
+    app: &AppHandle,
+    state: &AppState,
+    bundle: &KnowledgeBundle,
+    lcu: &ReadOnlyLcuSource,
+    watch: &mut WatchState,
+) {
+    let phase = match lcu.get_gameflow_phase().await {
+        Ok(phase) => phase,
+        Err(_) => {
+            clear_champ_select(app, state, watch);
+            return;
+        }
+    };
+    if phase != "ChampSelect" {
+        clear_champ_select(app, state, watch);
+        return;
+    }
+    let snapshot = match lcu.get_champ_select_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::debug!("读取 LCU 选人快照失败: {error}");
+            return;
+        }
+    };
+    let game_mode = match lcu.get_gameflow_session().await {
+        Ok(session) => extract_game_mode(&session),
+        Err(_) => String::new(),
+    };
+    if !is_aram_mayhem(snapshot.queue_id, &game_mode) {
+        clear_champ_select(app, state, watch);
+        return;
+    }
+    let Some(current_id) = snapshot
+        .local_champion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        clear_champ_select(app, state, watch);
+        return;
+    };
+
+    let source = *state.champ_select_source.lock().unwrap();
+    let tencent_generation = state.tencent_generation.load(Ordering::SeqCst);
+    if source == ItemDataSource::Tencent {
+        let cache_missing = state.current_tencent_cache().is_none_or(|cache| {
+            !cache.hero_augments.contains_key(current_id)
+                || !cache.hero_shoes_core.contains_key(current_id)
+                || !cache
+                    .hero_equip_perf
+                    .contains_key(&equip_perf_cache_key(current_id, 2))
+        });
+        if cache_missing && !state.tencent_syncing.load(Ordering::SeqCst) {
+            let attempt_key = format!("{current_id}|{tencent_generation}");
+            if watch.champ_select_fetch_key.as_deref() != Some(&attempt_key) {
+                watch.champ_select_fetch_key = Some(attempt_key);
+                let app_clone = app.clone();
+                let state_clone = state.clone();
+                let hero_id = current_id.to_string();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) =
+                        fetch_single_tencent_hero(&app_clone, &state_clone, &hero_id).await
+                    {
+                        tracing::debug!("选人阶段按需抓取腾讯英雄数据失败: {error}");
+                    }
+                });
+            }
+        }
+    }
+
+    let key = format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        snapshot.queue_id,
+        current_id,
+        snapshot.bench_champions.join(","),
+        item_source_key(source),
+        tencent_generation,
+        bundle.meta.patch,
+        game_mode
+    );
+    if watch.champ_select_key.as_deref() != Some(&key) {
+        if publish_champ_select_hud(app, state, bundle, &snapshot) {
+            watch.champ_select_key = Some(key);
+            watch.champ_select_shown = true;
+        } else {
+            watch.champ_select_key = None;
+            watch.champ_select_shown = false;
+            hide_champ_select_hud(app);
+        }
+    } else if watch.champ_select_shown && !position_champ_select_hud(app) {
+        position_champ_select_preview(app);
+    }
+    if watch.champ_select_shown {
+        let hero_label = bundle
+            .heroes
+            .get(current_id)
+            .map(|hero| hero.name.as_str())
+            .unwrap_or(current_id);
+        update_watcher_status(app, state, "active", format!("选人阶段 · {hero_label}"));
+    }
 }
 
 /// 任意升级或新一次阵亡都开启短时高频监听窗口，覆盖 21 级/K/DA/Pentakill 等额外选卡与连续排队选卡。
@@ -496,11 +621,13 @@ fn sync_item_hud(
 async fn run_match_watcher(app: AppHandle) {
     let state = app.state::<AppState>().inner().clone();
     let live_source = LiveClientApiSource::new().ok();
+    let lcu_source = ReadOnlyLcuSource::with_default_lockfile();
     let _ = enable_per_monitor_v2();
 
     let mut watch = WatchState::new();
     let mut context_cache: Option<(LiveMatchContext, Instant)> = None;
     let mut next_context_at = Instant::now();
+    let mut next_champ_select_at = Instant::now();
 
     loop {
         if !state.auto_detect.load(Ordering::SeqCst) {
@@ -512,6 +639,7 @@ async fn run_match_watcher(app: AppHandle) {
             {
                 hide_item_hud(&app);
             }
+            clear_champ_select(&app, &state, &mut watch);
             watch.reset_match();
             update_watcher_status(&app, &state, "paused", "已暂停");
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -528,6 +656,7 @@ async fn run_match_watcher(app: AppHandle) {
             {
                 hide_item_hud(&app);
             }
+            clear_champ_select(&app, &state, &mut watch);
             watch.reset_match();
             update_watcher_status(&app, &state, "syncing", "正在加载大数据…");
             tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -574,10 +703,35 @@ async fn run_match_watcher(app: AppHandle) {
                 hide_item_hud(&app);
             }
             watch.reset_match();
-            update_watcher_status(&app, &state, "idle", "等待进入海克斯大乱斗");
-            tokio::time::sleep(Duration::from_millis(IDLE_POLL_MS)).await;
+
+            let champ_enabled = state.champ_select_hud_enabled.load(Ordering::SeqCst);
+            if champ_enabled {
+                let poll_now = Instant::now();
+                if poll_now >= next_champ_select_at
+                    && find_lcu_client_window_rect().is_some()
+                {
+                    next_champ_select_at = poll_now + Duration::from_millis(CHAMP_SELECT_POLL_MS);
+                    poll_champ_select(&app, &state, &bundle, &lcu_source, &mut watch).await;
+                } else if find_lcu_client_window_rect().is_none() {
+                    clear_champ_select(&app, &state, &mut watch);
+                }
+            } else {
+                clear_champ_select(&app, &state, &mut watch);
+            }
+            if !watch.champ_select_shown {
+                update_watcher_status(&app, &state, "idle", "等待进入海克斯大乱斗");
+            }
+            let sleep_ms = if champ_enabled {
+                CHAMP_SELECT_POLL_MS.min(IDLE_POLL_MS)
+            } else {
+                IDLE_POLL_MS
+            };
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             continue;
         };
+
+        // 一旦检测到局内上下文（2999 接口恢复），立即隐藏选人 HUD。
+        clear_champ_select(&app, &state, &mut watch);
 
         if !context.supports_augments() {
             if watch.displayed.take().is_some() {
@@ -635,6 +789,7 @@ async fn run_match_watcher(app: AppHandle) {
 
         // 英雄确认后即后台预热该英雄核心/单件装备图标，打开商店时直接从本地缓存秒开。
         let item_source = *state.item_source.lock().unwrap();
+        let card_source = *state.card_source.lock().unwrap();
         let tencent_generation = state.tencent_generation.load(Ordering::SeqCst);
         let icon_hero_key = format!(
             "{}|{}|{}",
@@ -655,17 +810,25 @@ async fn run_match_watcher(app: AppHandle) {
             }
         }
 
-        // 当前源为腾讯国服且缓存缺该英雄时后台按需单抓，失败后同一英雄不每轮重试。
-        if item_source == ItemDataSource::Tencent {
+        // 装备或海克斯 HUD 选择腾讯国服且缓存缺该英雄时后台按需单抓，失败后同一英雄不每轮重试。
+        let wants_tencent = item_source == ItemDataSource::Tencent
+            || card_source == ItemDataSource::Tencent;
+        if wants_tencent {
             if let Some(hero_id) = context
                 .hero
                 .as_deref()
                 .and_then(|hero| resolve_hero(&bundle, hero))
                 .map(|resolved| resolved.id)
             {
-                let cache_missing = state
-                    .current_tencent_cache()
-                    .is_none_or(|cache| !cache.heroes.contains_key(&hero_id));
+                let cache_missing = state.current_tencent_cache().is_none_or(|cache| {
+                    (item_source == ItemDataSource::Tencent
+                        && (!cache.hero_shoes_core.contains_key(&hero_id)
+                            || !cache
+                                .hero_equip_perf
+                                .contains_key(&equip_perf_cache_key(&hero_id, 2))))
+                        || (card_source == ItemDataSource::Tencent
+                            && !cache.hero_augments.contains_key(&hero_id))
+                });
                 if cache_missing && !state.tencent_syncing.load(Ordering::SeqCst) {
                     let attempt_key = format!("{hero_id}|{tencent_generation}");
                     if watch.tencent_fetch_key.as_deref() != Some(&attempt_key) {
@@ -975,13 +1138,17 @@ async fn run_match_watcher(app: AppHandle) {
             .displayed
             .as_ref()
             .map(|selection| selection.slot_names.clone());
+        let tencent_cache = state.current_tencent_cache();
 
         let attempt = if let Some(recognized) = cached {
-            match prepare_frame_from_recognized(
+            match prepare_frame_from_recognized_with_source(
                 &bundle,
                 &recognized,
                 context,
                 fallback_slots.as_deref(),
+                card_source,
+                tencent_cache.as_deref(),
+                tencent_generation,
             ) {
                 Ok(prepared) => Attempt::Ready {
                     recognized,
@@ -1018,6 +1185,7 @@ async fn run_match_watcher(app: AppHandle) {
             let bundle_task = bundle.clone();
             let context_task = (*context).clone();
             let fallback_task = fallback_slots.clone();
+            let tencent_cache_task = tencent_cache.clone();
             let band_task = probe.band.clone();
             // 门禁胜出的槽位数优先，另一布局仍由 recognize_offer_band 回退尝试。
             let preferred_slots = expected_slot_count.or(watch.preferred_slot_count);
@@ -1050,11 +1218,14 @@ async fn run_match_watcher(app: AppHandle) {
                         recognized_from_auto(&auto)
                     }
                 };
-                let prepared = prepare_frame_from_recognized(
+                let prepared = prepare_frame_from_recognized_with_source(
                     &bundle_task,
                     &recognized,
                     &context_task,
                     fallback_task.as_deref(),
+                    card_source,
+                    tencent_cache_task.as_deref(),
+                    tencent_generation,
                 )?;
                 Ok::<_, String>((recognized, prepared))
             })

@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod commands;
+pub mod hero_icons;
 pub mod item_icons;
 pub mod models_api;
 pub mod portable;
@@ -36,6 +37,7 @@ pub fn run() {
         .setup(move |app| {
             service::init_hud_window(app.handle());
             service::init_item_hud_window(app.handle());
+            service::init_champ_select_hud_window(app.handle());
             service::apply_main_window_scale(app.handle());
             let icon_state = app.state::<AppState>().inner().clone();
             let preview_source = *icon_state.item_source.lock().unwrap();
@@ -47,6 +49,17 @@ pub fn run() {
                 icon_state.item_icons.warm().await;
                 if !preview_icons.is_empty() {
                     icon_state.item_icons.resolve(preview_icons).await;
+                }
+                icon_state.hero_icons.warm().await;
+                let preview_heroes: Vec<String> = crate::service::preview_champ_select_hud_payload(
+                    *icon_state.champ_select_source.lock().unwrap(),
+                )
+                .current
+                .into_iter()
+                .map(|hero| hero.name)
+                .collect();
+                if !preview_heroes.is_empty() {
+                    icon_state.hero_icons.resolve(preview_heroes).await;
                 }
             });
 
@@ -128,6 +141,9 @@ pub fn run() {
             commands::set_auto_detect,
             commands::set_hud_theme,
             commands::set_item_source,
+            commands::set_card_source,
+            commands::set_champ_select_source,
+            commands::set_champ_select_hud_enabled,
             commands::set_item_hud_mode,
             commands::set_item_hud_enabled,
             commands::set_item_hud_always_show,
@@ -135,7 +151,9 @@ pub fn run() {
             commands::get_item_comparison,
             commands::preview_hud,
             commands::preview_item_hud,
+            commands::preview_champ_select_hud,
             commands::resolve_item_icons,
+            commands::resolve_hero_icons,
             commands::get_settings,
             commands::save_settings,
             commands::list_models,

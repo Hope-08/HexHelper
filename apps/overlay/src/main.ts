@@ -1,4 +1,5 @@
 import "./styles.css";
+import { mountChampSelectHudWindow } from "./champ_select_hud";
 import { mountControlWindow } from "./control";
 import { requireElement } from "./dom";
 import { mountHudWindow } from "./hud";
@@ -10,6 +11,8 @@ async function boot(): Promise<void> {
     await mountHudWindow(root);
   } else if (window.location.hash === "#items") {
     await mountItemHudWindow(root);
+  } else if (window.location.hash === "#champ-select") {
+    await mountChampSelectHudWindow(root);
   } else {
     await mountControlWindow(root);
   }

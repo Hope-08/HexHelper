@@ -81,6 +81,17 @@ function resolveHeroCandidateId(
   return fast.ranked[0]?.augment_id ?? null;
 }
 
+function signedPct(value: number, digits = 1): string {
+  if (!Number.isFinite(value)) return "--";
+  return `${value > 0 ? "+" : ""}${(value * 100).toFixed(digits)}%`;
+}
+
+function sourceMetaLabel(fast: FastLayerPayload): string {
+  return [fast.source_label, fast.band_label, fast.data_date]
+    .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+    .join(" · ");
+}
+
 function usableText(value: string | null | undefined): string {
   const trimmed = (value ?? "").trim();
   if (!trimmed || trimmed === "—" || trimmed === "-" || trimmed === "无") {
@@ -272,9 +283,23 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
             ? `<span class="hex-pending"><span class="pulse-dot"></span>AI 分析中</span>`
             : "";
 
+        const officialParts: string[] = [];
+        if (cand.official_tier) officialParts.push(`评级 ${cand.official_tier}`);
+        if (cand.lift != null && Number.isFinite(cand.lift)) {
+          officialParts.push(`提升 ${signedPct(cand.lift)}`);
+        }
+        const officialMetric =
+          officialParts.length > 0
+            ? `<span class="hex-official">${esc(officialParts.join(" · "))}</span>`
+            : "";
         const subParts = [
-          cand.top_games > 0 ? `<span>高分 ${pct(cand.top_wilson)}</span>` : "",
-          hasSamples ? `<span>${esc(formatCompactGames(cand.all_games))}</span>` : `<span>暂无样本</span>`,
+          officialMetric,
+          !officialMetric && cand.top_games > 0
+            ? `<span>高分 ${pct(cand.top_wilson)}</span>`
+            : "",
+          hasSamples
+            ? `<span>${esc(formatCompactGames(cand.all_games))}</span>`
+            : `<span>暂无样本</span>`,
         ].join("");
 
         const width = hasSamples ? meterWidth(cand.all_wilson) : 0;
@@ -300,7 +325,10 @@ export async function mountHudWindow(root: HTMLElement): Promise<void> {
 
   function renderSummary(): void {
     if (!fast) return;
-    summaryEl.innerHTML = buildBriefHtml(fast, smart);
+    const meta = sourceMetaLabel(fast);
+    summaryEl.innerHTML =
+      buildBriefHtml(fast, smart) +
+      (meta ? `<span class="hex-brief__source num" title="${esc(meta)}">${esc(meta)}</span>` : "");
     syncFrameSize();
   }
 

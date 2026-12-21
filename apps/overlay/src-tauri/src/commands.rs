@@ -40,6 +40,34 @@ fn update_config(
     Ok(())
 }
 
+fn parse_data_source(raw: &str, label: &str) -> Result<ItemDataSource, String> {
+    match raw.trim() {
+        "aramhex" => Ok(ItemDataSource::Aramhex),
+        "tencent" => Ok(ItemDataSource::Tencent),
+        other => Err(format!("不支持的{label}数据源：{other}")),
+    }
+}
+
+fn spawn_tencent_sync_if_needed(app: &AppHandle, state: &AppState, source: ItemDataSource) {
+    if source != ItemDataSource::Tencent {
+        return;
+    }
+    if state
+        .current_tencent_cache()
+        .is_some_and(|cache| !cache.hero_ranks.heroes.is_empty())
+    {
+        return;
+    }
+    let app_clone = app.clone();
+    let state_clone = state.clone();
+    tauri::async_runtime::spawn(async move {
+        match service::check_and_sync_tencent(&app_clone, &state_clone, true).await {
+            Ok(outcome) => tracing::info!("切换腾讯源后同步: {}", outcome.message),
+            Err(error) => tracing::warn!("切换腾讯源后同步腾讯数据失败: {error}"),
+        }
+    });
+}
+
 #[tauri::command]
 pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
     Bootstrap {
@@ -66,6 +94,7 @@ pub fn set_auto_detect(
     if !enabled {
         service::hide_hud(&app);
         service::hide_item_hud(&app);
+        service::hide_champ_select_hud_immediate(&app);
         service::update_watcher_status(
             &app,
             &state,
@@ -84,26 +113,53 @@ pub fn set_item_source(
     state: State<'_, AppState>,
     source: String,
 ) -> Result<(), String> {
-    let parsed = match source.trim() {
-        "aramhex" => ItemDataSource::Aramhex,
-        "tencent" => ItemDataSource::Tencent,
-        other => return Err(format!("不支持的装备数据源：{other}")),
-    };
+    let parsed = parse_data_source(&source, "装备")?;
     update_config(state.inner(), |config| config.item_source = parsed)?;
     *state.item_source.lock().unwrap() = parsed;
-    if parsed == ItemDataSource::Tencent
-        && state
-            .current_tencent_cache()
-            .is_none_or(|cache| cache.heroes.is_empty())
-    {
-        let app_clone = app.clone();
-        let state_clone = state.inner().clone();
-        tauri::async_runtime::spawn(async move {
-            match service::check_and_sync_tencent(&app_clone, &state_clone, true).await {
-                Ok(outcome) => tracing::info!("切换腾讯源后同步: {}", outcome.message),
-                Err(error) => tracing::warn!("切换腾讯源后同步腾讯装备数据失败: {error}"),
-            }
-        });
+    spawn_tencent_sync_if_needed(&app, state.inner(), parsed);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_card_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<(), String> {
+    let parsed = parse_data_source(&source, "海克斯")?;
+    update_config(state.inner(), |config| config.card_source = parsed)?;
+    *state.card_source.lock().unwrap() = parsed;
+    spawn_tencent_sync_if_needed(&app, state.inner(), parsed);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_champ_select_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<(), String> {
+    let parsed = parse_data_source(&source, "选人")?;
+    update_config(state.inner(), |config| config.champ_select_source = parsed)?;
+    *state.champ_select_source.lock().unwrap() = parsed;
+    spawn_tencent_sync_if_needed(&app, state.inner(), parsed);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_champ_select_hud_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    update_config(state.inner(), |config| {
+        config.champ_select_hud_enabled = enabled;
+    })?;
+    state
+        .champ_select_hud_enabled
+        .store(enabled, Ordering::SeqCst);
+    if !enabled {
+        service::hide_champ_select_hud_immediate(&app);
     }
     Ok(())
 }
@@ -199,11 +255,25 @@ pub fn preview_item_hud(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn preview_champ_select_hud(app: AppHandle) -> Result<(), String> {
+    service::trigger_champ_select_preview(&app)
+}
+
+#[tauri::command]
 pub async fn resolve_item_icons(
     state: State<'_, AppState>,
     names: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
     let store = state.item_icons.clone();
+    Ok(store.resolve(names).await)
+}
+
+#[tauri::command]
+pub async fn resolve_hero_icons(
+    state: State<'_, AppState>,
+    names: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let store = state.hero_icons.clone();
     Ok(store.resolve(names).await)
 }
 

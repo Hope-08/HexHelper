@@ -117,7 +117,7 @@ fn compare_original_key(left: &str, right: &str) -> std::cmp::Ordering {
     }
 }
 
-fn parse_dtstat_date(value: Option<&Value>) -> Result<String, DataError> {
+pub(super) fn parse_dtstat_date(value: Option<&Value>) -> Result<String, DataError> {
     let raw = match value {
         Some(Value::String(text)) => text.trim().to_string(),
         Some(Value::Number(number)) => number.to_string(),
@@ -470,7 +470,7 @@ pub fn save_tencent_cache_atomic(
     )
 }
 
-fn current_fetched_at() -> String {
+pub(super) fn current_fetched_at() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())

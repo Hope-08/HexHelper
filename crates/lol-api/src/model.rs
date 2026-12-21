@@ -56,6 +56,45 @@ impl LiveMatchContext {
     }
 }
 
+/// LCU 选人阶段快照（仅只读阵容与备选席信息，不包含任何重随/骰子状态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChampSelectSnapshot {
+    #[serde(default)]
+    pub queue_id: i64,
+    #[serde(default)]
+    pub local_champion_id: Option<String>,
+    #[serde(default)]
+    pub my_team: Vec<String>,
+    #[serde(default)]
+    pub bench_champions: Vec<String>,
+    #[serde(default)]
+    pub their_team: Vec<String>,
+}
+
+/// 判断是否为海克斯大乱斗（ARAM Mayhem）：队列 2400 或游戏模式 KIWI。
+pub fn is_aram_mayhem(queue_id: i64, game_mode: &str) -> bool {
+    queue_id == 2400 || game_mode.trim().eq_ignore_ascii_case("KIWI")
+}
+
+/// 从 LCU gameflow session / champ select session JSON 中提取游戏模式（如 KIWI）。
+pub fn extract_game_mode(value: &Value) -> String {
+    for pointer in [
+        "/gameMode",
+        "/gameData/gameMode",
+        "/gameData/queue/gameMode",
+    ] {
+        if let Some(mode) = value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+        {
+            return mode.to_string();
+        }
+    }
+    String::new()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LolApiError {
     #[error("当前未检测到进行中的对局: {0}")]

@@ -46,6 +46,9 @@ pub struct SettingsView {
     pub item_hud_enabled: bool,
     pub item_hud_always_show: bool,
     pub card_hud_enabled: bool,
+    pub card_source: ItemDataSource,
+    pub champ_select_hud_enabled: bool,
+    pub champ_select_source: ItemDataSource,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,6 +146,9 @@ pub fn build_settings_view(loaded: &LoadedConfig) -> SettingsView {
         item_hud_enabled: loaded.config.item_hud_enabled,
         item_hud_always_show: loaded.config.item_hud_always_show,
         card_hud_enabled: loaded.config.card_hud_enabled,
+        card_source: loaded.config.card_source,
+        champ_select_hud_enabled: loaded.config.champ_select_hud_enabled,
+        champ_select_source: loaded.config.champ_select_source,
     }
 }
 
@@ -227,6 +233,9 @@ pub fn apply_settings(
         item_hud_enabled: loaded.config.item_hud_enabled,
         item_hud_always_show: loaded.config.item_hud_always_show,
         card_hud_enabled: loaded.config.card_hud_enabled,
+        card_source: loaded.config.card_source,
+        champ_select_hud_enabled: loaded.config.champ_select_hud_enabled,
+        champ_select_source: loaded.config.champ_select_source,
         auto_detect: request.auto_detect.unwrap_or(loaded.config.auto_detect),
     })
 }
@@ -275,6 +284,9 @@ mod tests {
         assert!(view.item_hud_enabled);
         assert!(!view.item_hud_always_show);
         assert!(view.card_hud_enabled);
+        assert_eq!(view.card_source, ItemDataSource::Aramhex);
+        assert!(view.champ_select_hud_enabled);
+        assert_eq!(view.champ_select_source, ItemDataSource::Aramhex);
     }
 
     #[test]
@@ -305,7 +317,10 @@ mod tests {
             "item_hud_mode": "compact",
             "item_hud_enabled": false,
             "item_hud_always_show": true,
-            "card_hud_enabled": false
+            "card_hud_enabled": false,
+            "card_source": "tencent",
+            "champ_select_hud_enabled": false,
+            "champ_select_source": "tencent"
         }"#;
         let loaded = loaded_from(text);
         let request = SaveSettingsRequest {
@@ -353,6 +368,9 @@ mod tests {
         assert!(!config.item_hud_enabled);
         assert!(config.item_hud_always_show);
         assert!(!config.card_hud_enabled);
+        assert_eq!(config.card_source, ItemDataSource::Tencent);
+        assert!(!config.champ_select_hud_enabled);
+        assert_eq!(config.champ_select_source, ItemDataSource::Tencent);
         let p2 = &config.llm.profiles["p2"];
         assert_eq!(p2.api_key, "");
         assert_eq!(p2.max_tokens, 2048);
@@ -368,6 +386,9 @@ mod tests {
         assert!(!view.item_hud_enabled);
         assert!(view.item_hud_always_show);
         assert!(!view.card_hud_enabled);
+        assert_eq!(view.card_source, ItemDataSource::Tencent);
+        assert!(!view.champ_select_hud_enabled);
+        assert_eq!(view.champ_select_source, ItemDataSource::Tencent);
 
         let mut update_key = request.clone();
         update_key.profiles[0].api_key = Some(" new-secret ".to_string());

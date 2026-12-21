@@ -4,8 +4,9 @@ use serde_json::json;
 
 use crate::test_support::{start_mock, MockResponse};
 use crate::{
-    is_loopback_url, parse_champ_select_session, parse_gameflow_session, FixtureGameStateSource,
-    GameStateSource, LiveClientApiSource, LolApiError, LcuLockfile, ReadOnlyLcuSource,
+    extract_game_mode, is_aram_mayhem, is_loopback_url, parse_champ_select_session,
+    parse_champ_select_snapshot, parse_gameflow_session, FixtureGameStateSource, GameStateSource,
+    LiveClientApiSource, LolApiError, LcuLockfile, ReadOnlyLcuSource,
 };
 
 const SAMPLE_ALLGAMEDATA: &str = r#"{
@@ -162,7 +163,7 @@ async fn lcu_reads_champ_select_using_only_get_and_lockfile_auth() {
     )
     .unwrap();
 
-    let source = ReadOnlyLcuSource::new(&lockfile_path);
+    let source = ReadOnlyLcuSource::new(&lockfile_path).with_lockfile_only();
     let context = source.fetch_state().await.expect("fetch lcu state");
     assert_eq!(context.source, "lcu");
     assert_eq!(context.phase, "ChampSelect");
@@ -182,7 +183,7 @@ async fn lcu_reports_missing_lockfile_and_idle_phase_gracefully() {
         "hexhelper-missing-lockfile-{}/lockfile",
         std::process::id()
     ));
-    let source = ReadOnlyLcuSource::new(&missing);
+    let source = ReadOnlyLcuSource::new(&missing).with_lockfile_only();
     let error = source.fetch_state().await.expect_err("missing lockfile");
     assert!(matches!(error, LolApiError::LcuUnavailable(_)), "unexpected: {error:?}");
     assert!(error.to_string().contains("未找到 LCU lockfile"));
@@ -204,7 +205,7 @@ async fn lcu_reports_missing_lockfile_and_idle_phase_gracefully() {
         format!("LeagueClient:4242:{port}:secret-token:http"),
     )
     .unwrap();
-    let source = ReadOnlyLcuSource::new(&lockfile_path);
+    let source = ReadOnlyLcuSource::new(&lockfile_path).with_lockfile_only();
     let error = source.fetch_state().await.expect_err("idle phase");
     assert!(matches!(error, LolApiError::NotInGame(_)), "unexpected: {error:?}");
     assert!(error.to_string().contains("Lobby"));
@@ -253,7 +254,7 @@ async fn lcu_reads_loading_phase_lineup_from_gameflow_session() {
         format!("LeagueClient:4242:{port}:secret-token:http"),
     )
     .unwrap();
-    let source = ReadOnlyLcuSource::new(&lockfile_path);
+    let source = ReadOnlyLcuSource::new(&lockfile_path).with_lockfile_only();
     let context = source.fetch_state().await.expect("fetch loading state");
     assert_eq!(context.phase, "GameStart");
     assert_eq!(context.hero.as_deref(), Some("99"));
@@ -298,4 +299,136 @@ async fn fixture_source_loads_standard_sample_offline() {
         context.enemies,
         vec!["赛恩", "奥恩", "蒙多医生", "克格莫", "璐璐"]
     );
+}
+
+#[test]
+fn parse_champ_select_snapshot_extracts_queue_teams_and_bench() {
+    let session = json!({
+        "queueId": 2400,
+        "localPlayerCellId": 2,
+        "myTeam": [
+            {"cellId": 1, "championId": 14},
+            {"cellId": 2, "championId": 157},
+            {"cellId": 3, "championId": 0}
+        ],
+        "benchChampions": [
+            {"championId": 10, "isPriority": true},
+            {"championId": 0},
+            {"championId": 22},
+            {"championId": 10},
+            "33"
+        ],
+        "theirTeam": [
+            {"championId": 516},
+            {"championId": 0},
+            {"championId": 36}
+        ]
+    });
+    let snapshot = parse_champ_select_snapshot(&session);
+    assert_eq!(snapshot.queue_id, 2400);
+    assert_eq!(snapshot.local_champion_id.as_deref(), Some("157"));
+    assert_eq!(snapshot.my_team, vec!["14", "157"]);
+    assert_eq!(snapshot.bench_champions, vec!["10", "22", "33"]);
+    assert_eq!(snapshot.their_team, vec!["516", "36"]);
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!json.contains("reroll"));
+    assert!(!json.contains("dice"));
+}
+
+#[test]
+fn parse_champ_select_snapshot_defaults_missing_fields() {
+    let snapshot = parse_champ_select_snapshot(&json!({}));
+    assert_eq!(snapshot.queue_id, 0);
+    assert_eq!(snapshot.local_champion_id, None);
+    assert!(snapshot.my_team.is_empty());
+    assert!(snapshot.bench_champions.is_empty());
+    assert!(snapshot.their_team.is_empty());
+
+    let string_queue = parse_champ_select_snapshot(&json!({
+        "queueId": "2400",
+        "localPlayerCellId": 0,
+        "myTeam": [{"cellId": 0, "championId": "99"}]
+    }));
+    assert_eq!(string_queue.queue_id, 2400);
+    assert_eq!(string_queue.local_champion_id.as_deref(), Some("99"));
+}
+
+#[test]
+fn is_aram_mayhem_matches_queue_2400_or_kiwi_mode() {
+    assert!(is_aram_mayhem(2400, ""));
+    assert!(is_aram_mayhem(2400, "CLASSIC"));
+    assert!(is_aram_mayhem(0, "KIWI"));
+    assert!(is_aram_mayhem(450, " kiwi "));
+    assert!(!is_aram_mayhem(450, "ARAM"));
+    assert!(!is_aram_mayhem(0, ""));
+}
+
+#[test]
+fn extracts_game_mode_from_session_variants() {
+    assert_eq!(extract_game_mode(&json!({"gameMode": "KIWI"})), "KIWI");
+    assert_eq!(
+        extract_game_mode(&json!({"gameData": {"gameMode": "KIWI"}})),
+        "KIWI"
+    );
+    assert_eq!(
+        extract_game_mode(&json!({"gameData": {"queue": {"gameMode": "KIWI"}}})),
+        "KIWI"
+    );
+    assert_eq!(extract_game_mode(&json!({"gameData": {}})), "");
+    assert_eq!(extract_game_mode(&json!({})), "");
+}
+
+#[tokio::test]
+async fn lcu_reads_champ_select_snapshot_with_get_only() {
+    let mock = start_mock(|request| {
+        assert_eq!(request.method, "GET", "LCU 只允许 GET 请求");
+        assert_eq!(
+            parse_basic_auth(request.headers.get("authorization")).as_deref(),
+            Some("riot:secret-token")
+        );
+        match request.path.as_str() {
+            "/lol-champ-select/v1/session" => MockResponse::json(
+                json!({
+                    "queueId": 2400,
+                    "localPlayerCellId": 0,
+                    "myTeam": [{"cellId": 0, "championId": 157}],
+                    "benchChampions": [{"championId": 10}, {"championId": 22}],
+                    "theirTeam": [{"championId": 516}]
+                })
+                .to_string(),
+            ),
+            other => MockResponse::status(404, format!("unexpected path {other}")),
+        }
+    })
+    .await;
+    let dir = std::env::temp_dir().join(format!(
+        "hexhelper-lcu-snapshot-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lockfile_path = dir.join("lockfile");
+    let port = mock.base_url.rsplit(':').next().unwrap();
+    std::fs::write(
+        &lockfile_path,
+        format!("LeagueClient:4242:{port}:secret-token:http"),
+    )
+    .unwrap();
+
+    let source = ReadOnlyLcuSource::new(&lockfile_path).with_lockfile_only();
+    let snapshot = source
+        .get_champ_select_snapshot()
+        .await
+        .expect("fetch snapshot");
+    assert_eq!(snapshot.queue_id, 2400);
+    assert_eq!(snapshot.local_champion_id.as_deref(), Some("157"));
+    assert_eq!(snapshot.my_team, vec!["157"]);
+    assert_eq!(snapshot.bench_champions, vec!["10", "22"]);
+    assert_eq!(snapshot.their_team, vec!["516"]);
+
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert!(requests.iter().all(|request| request.body.is_empty()));
+    drop(requests);
+    let _ = std::fs::remove_dir_all(&dir);
 }

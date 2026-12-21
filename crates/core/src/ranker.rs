@@ -63,6 +63,12 @@ pub struct CandidateScore {
     pub top_win_rate: f64,
     pub top_wilson: f64,
     pub tags: Vec<Tag>,
+    /// 腾讯国服官方评级（S/A/B/C...），仅腾讯源填充。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_tier: Option<String>,
+    /// 腾讯国服 lift 提升幅度（比例），仅腾讯源填充。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift: Option<f64>,
 }
 
 /// Wilson 95% 置信下界（z = 1.96）。样本为 0 时返回 0。
@@ -485,6 +491,8 @@ fn score_candidate(
         top_win_rate: top_stat.win_rate,
         top_wilson,
         tags,
+        official_tier: None,
+        lift: None,
     }
 }
 

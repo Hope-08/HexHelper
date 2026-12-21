@@ -66,12 +66,12 @@ if (Test-Path $bundlePath) {
     Copy-Item -Path $bundlePath -Destination (Join-Path $outCacheDir "knowledge_bundle.json") -Force
 }
 
-# 若本地已生成腾讯国服装备缓存，一并作为离线种子打包；首次启动仍会自动检查更新
-$tencentCachePath = Join-Path $root "data\cache\tencent_items.json"
+# 若本地已生成腾讯国服海克斯/装备缓存，一并作为离线种子打包；首次启动仍会自动检查更新
+$tencentCachePath = Join-Path $root "data\cache\tencent_hex_cache.json"
 if (Test-Path $tencentCachePath) {
     $outCacheDir = Join-Path $outDir "data\cache"
     New-Item -ItemType Directory -Path $outCacheDir -Force | Out-Null
-    Copy-Item -Path $tencentCachePath -Destination (Join-Path $outCacheDir "tencent_items.json") -Force
+    Copy-Item -Path $tencentCachePath -Destination (Join-Path $outCacheDir "tencent_hex_cache.json") -Force
 }
 
 $readme = @"
@@ -80,7 +80,7 @@ HexHelper 0.1.3 绿色便携版 使用说明
 
 1. 开箱即用（零下载、零校准、不填密钥也能用）
    将整个 HexHelper-Portable 目录拷贝到任意电脑，双击 hex-overlay.exe 即可运行。
-   内置全套本地识图模型、初始胜率库（以及存在时的腾讯国服装备缓存种子）；
+   内置全套本地识图模型、初始胜率库（以及存在时的腾讯国服海克斯/装备缓存种子）；
    启动后及每 6 小时自动静默检查两源数据更新。
 
 2. 游戏画面设置
@@ -92,17 +92,20 @@ HexHelper 0.1.3 绿色便携版 使用说明
    - 弹出海克斯选卡卡片（三选一或四选一）时，局内海克斯 HUD 自动对齐到候选卡正上方；选完自动隐藏。
    - 海克斯 HUD 永久鼠标穿透、永不抢焦点，不挡点卡；切出游戏瞬间自动隐藏。
    - 打开游戏商店时，屏幕右侧自动显示装备专属 HUD；关闭商店自动隐藏，不显示金币/价格，也不会自动购买。
-   - 装备 HUD 支持两个数据源：aramhex-data（默认主源，前 5% 高分段，核心路线最多 3 套）与腾讯国服
-     （全分段，核心路线最多 5 套）；均展示单件装备 Top 10，并标记低样本/低占比。
+   - 装备 HUD、海克斯 HUD 与选人 HUD 均支持独立切换两个数据源：
+     aramhex-data（前 5% 高分段）与腾讯国服（全分段）。
    - 装备 HUD 支持完整版（400×560，最多 5 套核心）与紧凑版（380×440，最多 3 套核心），
      永久鼠标穿透、不抢焦点；可在主控台开启「始终显示装备 HUD」或点击「预览装备 HUD」。
-   - 主控台保留三套源计划背景原画，按 780×622 双栏工作台分区，已取消全部全局快捷键；托盘不再提供预览入口：
-     顶部「启用」开关（识别海克斯选卡与商店）；左栏「海克斯 HUD」管理开关与预览海克斯 HUD，并内嵌「AI 建议」状态卡和配置入口；
-     右栏「装备 HUD」管理开关、始终显示、数据源、尺寸、双源对照与预览装备 HUD；底部「大数据更新」并排显示两源状态，
-     最下方「外观主题」横条切换三套主题。常用控制无需滚动即可见。
+   - 选人 HUD 在 ARAM 海克斯大乱斗选人阶段自动贴靠客户端左侧外缘显示当前英雄评级、Top 3 海克斯预告
+     与 Top 5 备选席，永久穿透不抢焦点；可点击主控台「预览选人 HUD」查看。
+   - 海克斯 HUD 腾讯源基于腾讯国服全分段榜单，副指标展示官方 S/A/B/C 评级与提升幅度，底栏标注数据源与日期。
+   - 主控台保留三套源计划背景原画，按 780×700 双栏工作台分区，已取消全部全局快捷键；托盘不再提供预览入口：
+     顶部「启用」开关（识别海克斯选卡与商店）；左栏「海克斯 HUD」管理开关、独立数据源与预览海克斯 HUD，并内嵌「AI 建议」状态卡和配置入口；
+     右栏「装备 HUD」管理开关、始终显示、数据源、尺寸、双源对照与预览装备 HUD；下方「选人 HUD」横条管理开关、数据源与预览；
+     底部「大数据更新」并排显示两源状态，最下方「外观主题」横条切换三套主题。常用控制无需滚动即可见。
    - 主控台「大数据更新」可手动点击「检查更新」强制刷新腾讯源。同步失败时保留旧缓存；
      本地腾讯缓存 1 小时内且覆盖全部英雄时，启动/后台检查会跳过重复全量抓取；腾讯同步致命失败 1 小时后重试。
-   - 装备图标自动从 Riot Data Dragon 动态获取并缓存到用户目录 %APPDATA%\HexHelper\item-icons\，
+   - 装备图标与英雄头像自动从 Riot Data Dragon 动态获取并缓存到用户目录 %APPDATA%\HexHelper\，
      首次联网后即可离线秒开；断网或映射缺失时自动回退为单字占位。
 
 4. 选配 AI 建议

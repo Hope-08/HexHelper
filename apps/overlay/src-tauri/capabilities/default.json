@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "HexHelper 主控窗、局内全息 HUD 与装备 HUD 权限",
-  "windows": ["main", "hud", "item-hud"],
+  "description": "HexHelper 主控窗、局内全息 HUD、装备 HUD 与选人 HUD 权限",
+  "windows": ["main", "hud", "item-hud", "champ_select_hud"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging"

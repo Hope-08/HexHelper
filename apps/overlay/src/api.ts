@@ -34,12 +34,20 @@ export const api = {
   setHudTheme: (theme: ProjectTheme) => call<string>("set_hud_theme", { theme }),
   previewHud: () => call<void>("preview_hud"),
   previewItemHud: () => call<void>("preview_item_hud"),
+  previewChampSelectHud: () => call<void>("preview_champ_select_hud"),
   resolveItemIcons: (names: string[]) =>
     call<Record<string, string>>("resolve_item_icons", { names }),
+  resolveHeroIcons: (names: string[]) =>
+    call<Record<string, string>>("resolve_hero_icons", { names }),
   getSettings: () => call<SettingsView>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) =>
     call<SettingsView>("save_settings", { request }),
   setItemSource: (source: ItemDataSource) => call<void>("set_item_source", { source }),
+  setCardSource: (source: ItemDataSource) => call<void>("set_card_source", { source }),
+  setChampSelectSource: (source: ItemDataSource) =>
+    call<void>("set_champ_select_source", { source }),
+  setChampSelectHudEnabled: (enabled: boolean) =>
+    call<void>("set_champ_select_hud_enabled", { enabled }),
   setItemHudMode: (mode: ItemHudMode) => call<void>("set_item_hud_mode", { mode }),
   setItemHudEnabled: (enabled: boolean) => call<void>("set_item_hud_enabled", { enabled }),
   setItemHudAlwaysShow: (enabled: boolean) =>
@@ -65,6 +73,9 @@ export const eventNames = {
   itemHudShow: "item-hud-show",
   itemHudHide: "item-hud-hide",
   itemHudClear: "item-hud-clear",
+  champSelectHudData: "champ-select-hud-data",
+  champSelectHudShow: "champ-select-hud-show",
+  champSelectHudHide: "champ-select-hud-hide",
   watcherStatus: "watcher-status",
   statusUpdated: "status-updated",
   notice: "app-notice",

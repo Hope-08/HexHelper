@@ -94,6 +94,15 @@ pub struct AppConfig {
     pub item_hud_always_show: bool,
     #[serde(default = "default_true")]
     pub card_hud_enabled: bool,
+    /// 海克斯 HUD 数据源（aramhex / tencent），独立于装备与选人 HUD。
+    #[serde(default)]
+    pub card_source: ItemDataSource,
+    /// 选人 HUD 开关，默认开启。
+    #[serde(default = "default_true")]
+    pub champ_select_hud_enabled: bool,
+    /// 选人 HUD 数据源（aramhex / tencent），默认 aramhex。
+    #[serde(default)]
+    pub champ_select_source: ItemDataSource,
     #[serde(default = "default_true")]
     pub auto_detect: bool,
 }
@@ -329,6 +338,9 @@ mod tests {
         assert!(config.item_hud_enabled);
         assert!(!config.item_hud_always_show);
         assert!(config.card_hud_enabled);
+        assert_eq!(config.card_source, ItemDataSource::Aramhex);
+        assert!(config.champ_select_hud_enabled);
+        assert_eq!(config.champ_select_source, ItemDataSource::Aramhex);
         assert!(config.auto_detect);
     }
 
@@ -347,6 +359,9 @@ mod tests {
         assert!(config.item_hud_enabled);
         assert!(!config.item_hud_always_show);
         assert!(config.card_hud_enabled);
+        assert_eq!(config.card_source, ItemDataSource::Aramhex);
+        assert!(config.champ_select_hud_enabled);
+        assert_eq!(config.champ_select_source, ItemDataSource::Aramhex);
         assert!(config.auto_detect);
     }
 
@@ -363,6 +378,9 @@ mod tests {
             "item_hud_enabled": false,
             "item_hud_always_show": true,
             "card_hud_enabled": false,
+            "card_source": "tencent",
+            "champ_select_hud_enabled": false,
+            "champ_select_source": "tencent",
             "auto_detect": false
         }"#;
         let config = AppConfig::from_str(text).unwrap();
@@ -371,6 +389,9 @@ mod tests {
         assert!(!config.item_hud_enabled);
         assert!(config.item_hud_always_show);
         assert!(!config.card_hud_enabled);
+        assert_eq!(config.card_source, ItemDataSource::Tencent);
+        assert!(!config.champ_select_hud_enabled);
+        assert_eq!(config.champ_select_source, ItemDataSource::Tencent);
         assert!(!config.auto_detect);
 
         let value = serde_json::to_value(&config).unwrap();
@@ -379,11 +400,17 @@ mod tests {
         assert_eq!(value["item_hud_enabled"].as_bool(), Some(false));
         assert_eq!(value["item_hud_always_show"].as_bool(), Some(true));
         assert_eq!(value["card_hud_enabled"].as_bool(), Some(false));
+        assert_eq!(value["card_source"].as_str(), Some("tencent"));
+        assert_eq!(value["champ_select_hud_enabled"].as_bool(), Some(false));
+        assert_eq!(value["champ_select_source"].as_str(), Some("tencent"));
         assert_eq!(value["auto_detect"].as_bool(), Some(false));
 
         let reparsed: AppConfig = serde_json::from_value(value).unwrap();
         assert_eq!(reparsed.item_source, ItemDataSource::Tencent);
         assert_eq!(reparsed.item_hud_mode, ItemHudMode::Compact);
+        assert_eq!(reparsed.card_source, ItemDataSource::Tencent);
+        assert_eq!(reparsed.champ_select_source, ItemDataSource::Tencent);
+        assert!(!reparsed.champ_select_hud_enabled);
 
         let default_text = r#"{
             "llm": {
@@ -396,9 +423,13 @@ mod tests {
         let default_value = serde_json::to_value(&defaults).unwrap();
         assert_eq!(default_value["item_source"].as_str(), Some("aramhex"));
         assert_eq!(default_value["item_hud_mode"].as_str(), Some("full"));
+        assert_eq!(default_value["card_source"].as_str(), Some("aramhex"));
+        assert_eq!(default_value["champ_select_hud_enabled"].as_bool(), Some(true));
+        assert_eq!(default_value["champ_select_source"].as_str(), Some("aramhex"));
         let default_reparsed: AppConfig = serde_json::from_value(default_value).unwrap();
         assert_eq!(default_reparsed.item_source, ItemDataSource::Aramhex);
         assert_eq!(default_reparsed.item_hud_mode, ItemHudMode::Full);
+        assert!(default_reparsed.champ_select_hud_enabled);
     }
 
     #[test]

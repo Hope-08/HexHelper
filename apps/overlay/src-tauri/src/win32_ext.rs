@@ -1,5 +1,120 @@
 use tauri::WebviewWindow;
 
+/// 屏幕/窗口物理像素矩形（用于选人 HUD 贴靠 LCU 客户端外缘计算）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+fn window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buffer = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+
+#[cfg(windows)]
+fn window_class(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buffer = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+
+/// 查找 LeagueClientUx 客户端窗口（标题为 League of Legends，排除游戏内 (TM) Client 与 Riot Client）。
+#[cfg(windows)]
+pub fn find_lcu_client_window_rect() -> Option<WindowRect> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, IsWindowVisible,
+    };
+
+    struct SearchState {
+        best_score: i32,
+        best: Option<WindowRect>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let state = &mut *(lparam as *mut SearchState);
+            let title = window_title(hwnd);
+            let class = window_class(hwnd);
+            let title_trimmed = title.trim();
+            if title_trimmed.is_empty()
+                || !title_trimmed.contains("League of Legends")
+                || title_trimmed.contains("Riot Client")
+                || title_trimmed.contains("(TM) Client")
+            {
+                return 1;
+            }
+            let score = if title_trimmed == "League of Legends" && class == "RiotWindowClass" {
+                3
+            } else if title_trimmed == "League of Legends" {
+                2
+            } else if class == "RiotWindowClass" {
+                1
+            } else {
+                0
+            };
+            if score <= state.best_score {
+                return 1;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let width = (rect.right - rect.left).max(0) as u32;
+            let height = (rect.bottom - rect.top).max(0) as u32;
+            if width == 0 || height == 0 {
+                return 1;
+            }
+            state.best_score = score;
+            state.best = Some(WindowRect {
+                x: rect.left,
+                y: rect.top,
+                width,
+                height,
+            });
+            1
+        }
+    }
+
+    let mut state = SearchState {
+        best_score: 0,
+        best: None,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_proc),
+            (&mut state as *mut SearchState) as LPARAM,
+        );
+    }
+    state.best
+}
+
+#[cfg(not(windows))]
+pub fn find_lcu_client_window_rect() -> Option<WindowRect> {
+    None
+}
+
 /// Windows 单实例命名互斥锁：防重复启动，二次双击时唤醒托盘里的旧主控窗。
 #[cfg(windows)]
 pub struct SingleInstanceGuard {

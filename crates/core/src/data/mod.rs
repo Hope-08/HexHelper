@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub mod tencent;
+pub mod tencent_hex;
 
 pub const DEFAULT_REPO_BASE: &str = "https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main";
 pub const FALLBACK_REPO_BASE: &str = "https://raw.githubusercontent.com/czgreat/aramhex-data/main";

@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use hexhelper_capture::{OnnxOcrDetEngine, OnnxOcrEngine};
 use hexhelper_core::{
-    load_bundle, load_tencent_cache, AdviceResponse, AppConfig, DataError, ItemDataSource,
-    ItemHudMode, KnowledgeBundle, TencentItemCache, TENCENT_CACHE_FILE,
+    load_bundle, load_tencent_hex_cache, AdviceResponse, AppConfig, DataError, ItemDataSource,
+    ItemHudMode, KnowledgeBundle, TencentHexCache, TENCENT_HEX_CACHE_FILE,
 };
 
 use crate::analysis::{AnalysisGate, PickedTracker, WatcherStatusPayload};
+use crate::hero_icons::HeroIconStore;
 use crate::item_icons::ItemIconStore;
 use crate::portable::{
     detect_portable_root, load_config, migrate_legacy_config, migrate_legacy_layout, user_config_dir,
@@ -25,9 +26,10 @@ pub struct AppState {
     pub ocr_dir: PathBuf,
     pub tencent_cache_path: PathBuf,
     pub item_icons: Arc<ItemIconStore>,
+    pub hero_icons: Arc<HeroIconStore>,
     pub bundle: Arc<RwLock<Option<Arc<KnowledgeBundle>>>>,
     pub bundle_error: Arc<Mutex<Option<String>>>,
-    pub tencent_cache: Arc<RwLock<Option<Arc<TencentItemCache>>>>,
+    pub tencent_cache: Arc<RwLock<Option<Arc<TencentHexCache>>>>,
     pub tencent_error: Arc<Mutex<Option<String>>>,
     pub tencent_syncing: Arc<AtomicBool>,
     pub tencent_generation: Arc<AtomicU64>,
@@ -46,12 +48,18 @@ pub struct AppState {
     pub item_hud_enabled: Arc<AtomicBool>,
     pub item_hud_always_show: Arc<AtomicBool>,
     pub card_hud_enabled: Arc<AtomicBool>,
+    pub card_source: Arc<Mutex<ItemDataSource>>,
+    pub champ_select_hud_enabled: Arc<AtomicBool>,
+    pub champ_select_source: Arc<Mutex<ItemDataSource>>,
     pub watcher_status: Arc<Mutex<WatcherStatusPayload>>,
     pub hud_theme: Arc<Mutex<String>>,
     pub preview_seq: Arc<AtomicU64>,
     pub item_hud_preview_seq: Arc<AtomicU64>,
     /// 装备 HUD 样式预览是否活跃；活跃期间 watcher 不覆盖或隐藏预览。
     pub item_hud_preview_active: Arc<AtomicBool>,
+    pub champ_select_preview_seq: Arc<AtomicU64>,
+    /// 选人 HUD 样式预览是否活跃；活跃期间 watcher 不覆盖或隐藏预览。
+    pub champ_select_preview_active: Arc<AtomicBool>,
     pub gate: Arc<AnalysisGate>,
 }
 
@@ -67,9 +75,10 @@ impl AppState {
         let tencent_cache_path = bundle_path
             .parent()
             .expect("知识库缓存路径必有父目录")
-            .join(TENCENT_CACHE_FILE);
+            .join(TENCENT_HEX_CACHE_FILE);
         let ocr_dir = root.join("data").join("models").join("ocr");
         let item_icons = Arc::new(ItemIconStore::new(config_dir.join("item-icons")));
+        let hero_icons = Arc::new(HeroIconStore::new(config_dir.join("hero-icons")));
         let loaded_cfg = load_config(&config_dir).ok().map(|item| item.config);
         let auto_detect = loaded_cfg.as_ref().map(|cfg| cfg.auto_detect).unwrap_or(true);
         let item_source = loaded_cfg
@@ -92,6 +101,18 @@ impl AppState {
             .as_ref()
             .map(|cfg| cfg.card_hud_enabled)
             .unwrap_or(true);
+        let card_source = loaded_cfg
+            .as_ref()
+            .map(|cfg| cfg.card_source)
+            .unwrap_or_default();
+        let champ_select_hud_enabled = loaded_cfg
+            .as_ref()
+            .map(|cfg| cfg.champ_select_hud_enabled)
+            .unwrap_or(true);
+        let champ_select_source = loaded_cfg
+            .as_ref()
+            .map(|cfg| cfg.champ_select_source)
+            .unwrap_or_default();
         let initial_status = WatcherStatusPayload {
             state: if auto_detect { "idle" } else { "paused" }.to_string(),
             label: if auto_detect {
@@ -111,6 +132,7 @@ impl AppState {
             ocr_dir,
             tencent_cache_path,
             item_icons,
+            hero_icons,
             bundle: Arc::new(RwLock::new(None)),
             bundle_error: Arc::new(Mutex::new(None)),
             tencent_cache: Arc::new(RwLock::new(None)),
@@ -130,11 +152,16 @@ impl AppState {
             item_hud_enabled: Arc::new(AtomicBool::new(item_hud_enabled)),
             item_hud_always_show: Arc::new(AtomicBool::new(item_hud_always_show)),
             card_hud_enabled: Arc::new(AtomicBool::new(card_hud_enabled)),
+            card_source: Arc::new(Mutex::new(card_source)),
+            champ_select_hud_enabled: Arc::new(AtomicBool::new(champ_select_hud_enabled)),
+            champ_select_source: Arc::new(Mutex::new(champ_select_source)),
             watcher_status: Arc::new(Mutex::new(initial_status)),
             hud_theme: Arc::new(Mutex::new("eclipse".to_string())),
             preview_seq: Arc::new(AtomicU64::new(0)),
             item_hud_preview_seq: Arc::new(AtomicU64::new(0)),
             item_hud_preview_active: Arc::new(AtomicBool::new(false)),
+            champ_select_preview_seq: Arc::new(AtomicU64::new(0)),
+            champ_select_preview_active: Arc::new(AtomicBool::new(false)),
             gate: Arc::new(AnalysisGate::default()),
         };
         state.reload_bundle_from_disk();
@@ -171,7 +198,7 @@ impl AppState {
     }
 
     pub fn reload_tencent_cache_from_disk(&self) {
-        match load_tencent_cache(&self.tencent_cache_path) {
+        match load_tencent_hex_cache(&self.tencent_cache_path) {
             Ok(cache) => {
                 self.install_tencent_cache(cache);
                 *self.tencent_error.lock().unwrap() = None;
@@ -179,19 +206,19 @@ impl AppState {
             // 首次运行尚无缓存文件属于正常情况，不向用户报错。
             Err(DataError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!("读取腾讯装备缓存失败: {error}");
+                tracing::warn!("读取腾讯海克斯站缓存失败: {error}");
                 *self.tencent_error.lock().unwrap() =
-                    Some(format!("读取腾讯装备缓存失败：{error}"));
+                    Some(format!("读取腾讯海克斯站缓存失败：{error}"));
             }
         }
     }
 
-    pub fn install_tencent_cache(&self, cache: TencentItemCache) {
+    pub fn install_tencent_cache(&self, cache: TencentHexCache) {
         *self.tencent_cache.write().unwrap() = Some(Arc::new(cache));
         self.tencent_generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn current_tencent_cache(&self) -> Option<Arc<TencentItemCache>> {
+    pub fn current_tencent_cache(&self) -> Option<Arc<TencentHexCache>> {
         self.tencent_cache.read().unwrap().clone()
     }
 
@@ -205,6 +232,10 @@ impl AppState {
             .store(config.item_hud_always_show, Ordering::SeqCst);
         self.card_hud_enabled
             .store(config.card_hud_enabled, Ordering::SeqCst);
+        *self.card_source.lock().unwrap() = config.card_source;
+        self.champ_select_hud_enabled
+            .store(config.champ_select_hud_enabled, Ordering::SeqCst);
+        *self.champ_select_source.lock().unwrap() = config.champ_select_source;
     }
 
     pub fn config_save_path(&self) -> PathBuf {

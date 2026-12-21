@@ -134,6 +134,10 @@ pub struct FastLayerPayload {
     pub enemies: Vec<String>,
     pub picked: Vec<String>,
     pub local_summary: Option<LocalFallbackSummary>,
+    /// 海克斯 HUD 当前数据源标签（如 aramhex-data / 腾讯国服），用于底栏展示。
+    pub source_label: Option<String>,
+    pub band_label: Option<String>,
+    pub data_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +200,43 @@ pub struct WatcherStatusPayload {
     pub state: String,
     pub label: String,
     pub auto_detect: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChampSelectHeroView {
+    pub champion_id: String,
+    pub name: String,
+    pub tier: String,
+    pub rank: u32,
+    pub win_rate: f64,
+    pub games: u64,
+    pub win_rate_delta: f64,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChampSelectAugmentView {
+    pub augment_id: String,
+    pub name: String,
+    pub rarity: String,
+    pub win_rate: f64,
+    pub win_rate_delta: f64,
+    pub games: u64,
+    pub tier: String,
+    pub lift: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ChampSelectHudPayload {
+    pub source: ItemDataSource,
+    pub source_label: String,
+    pub band_label: String,
+    pub data_date: String,
+    pub syncing: bool,
+    pub preview: bool,
+    pub current: Option<ChampSelectHeroView>,
+    pub bench: Vec<ChampSelectHeroView>,
+    pub augment_previews: Vec<ChampSelectAugmentView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
