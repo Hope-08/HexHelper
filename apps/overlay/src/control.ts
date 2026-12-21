@@ -288,7 +288,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           <div class="cx-modal" role="document">
             <header class="cx-modal-head">
               <div class="cx-modal-heading">
-                <h2 id="ai-modal-title">AI 设置</h2>
+                <h2 id="ai-modal-title">AI 建议</h2>
                 <p>海克斯 HUD 的阵容与联动提示。</p>
               </div>
               <button type="button" class="cx-modal-close" id="btn-close-ai" aria-label="关闭弹窗" title="关闭 (Esc)">
@@ -570,9 +570,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
 
   function renderOverviewCanvas(): string {
     const unified = unifiedSource();
-    const ai = aiState();
     const info = watcherDisplay();
-    const busy = saveBusy || testBusy;
     const sourceTitle = unified
       ? `当前数据源：${sourceLabel(unified)}`
       : "切换数据源";
@@ -668,10 +666,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
               </div>
             </div>
             <div class="cx-portal-foot">
-              <div class="cx-portal-meta cx-portal-meta--ai">
-                <span>AI 建议</span>
-                ${switchHtml("toggle-ai", ai.enabled, ai.title, busy, "cx-sw--sm")}
-              </div>
               <button type="button" class="cx-trigger" data-action="preview-hex">预览 <span aria-hidden="true">›</span></button>
             </div>
           </section>
@@ -727,7 +721,7 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           <button type="button" class="cx-dock-btn" data-jump="data" title="查看双源对比">${uiIcon("data")}<span>数据对比</span></button>
           <button type="button" class="cx-dock-btn" data-action="check-sync"${syncBusy ? " disabled" : ""} title="检查两源数据更新">${uiIcon("refresh")}<span>${syncBusy ? "更新中…" : "更新数据"}</span></button>
           <span class="cx-dock-sep" aria-hidden="true"></span>
-          <button type="button" class="cx-dock-btn" id="btn-open-ai" data-action="open-ai" title="配置 AI 建议">${uiIcon("ai")}<span>AI 设置</span></button>
+          <button type="button" class="cx-dock-btn" id="btn-open-ai" data-action="open-ai" title="配置 AI 建议">${uiIcon("ai")}<span>AI 建议</span></button>
           <span class="cx-dock-sep" aria-hidden="true"></span>
           <div class="cx-theme-rings" role="group" aria-label="外观主题">${themeRingButtonsHtml()}</div>
         </div>
@@ -1039,30 +1033,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     });
   }
 
-  function aiState(): {
-    enabled: boolean;
-    label: string;
-    title: string;
-  } {
-    const profile = currentProfile();
-    const configured = Boolean(profile && profile.base_url.trim() && profile.model.trim());
-    let title: string;
-    if (!draft.enabled) {
-      title = "AI 建议已关闭，海克斯 HUD 仍显示本地胜率推荐；点击开启";
-    } else if (!profile) {
-      title = "AI 建议已开启，但尚未填写配置";
-    } else if (!configured) {
-      title = "AI 建议已开启，但当前配置未填写完整，海克斯 HUD 会自动退回本地推荐";
-    } else {
-      title = `AI 建议已开启 · ${profile.protocol} · ${profile.model}`;
-    }
-    return {
-      enabled: draft.enabled,
-      label: draft.enabled ? "已开启" : "已关闭",
-      title,
-    };
-  }
-
   function switchHtml(
     action: string,
     checked: boolean,
@@ -1239,41 +1209,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
     }
     if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
     lastFocus = null;
-  }
-
-  async function toggleAiEnabled(): Promise<void> {
-    if (saveBusy || testBusy) return;
-    if (!draft.enabled) {
-      const profile = currentProfile();
-      if (!profile || !profile.model.trim()) {
-        openAiModal();
-        draft.enabled = true;
-        renderAiOverview();
-        updateAiButtons();
-        setTestBox(
-          profile ? "请先填写模型名称再启用。" : "请先填写 AI 配置。",
-          "err",
-        );
-        return;
-      }
-    }
-    const prev = draft.enabled;
-    draft.enabled = !prev;
-    saveBusy = true;
-    renderAiOverview();
-    updateAiButtons();
-    try {
-      await saveDraftSettings();
-      notify(`AI 建议已${draft.enabled ? "启用" : "关闭"}`, "ok");
-    } catch (error) {
-      draft.enabled = prev;
-      renderAiOverview();
-      notify(`切换失败：${messageOf(error)}`, "err");
-    } finally {
-      saveBusy = false;
-      updateAiButtons();
-      renderAiOverview();
-    }
   }
 
   async function saveAiConfigFromModal(): Promise<void> {
@@ -1541,9 +1476,6 @@ export async function mountControlWindow(root: HTMLElement): Promise<void> {
           "装备 HUD 已显示",
           "装备 HUD 已隐藏",
         ]);
-        break;
-      case "toggle-ai":
-        void toggleAiEnabled();
         break;
       case "preview-champ":
         previewChamp();
