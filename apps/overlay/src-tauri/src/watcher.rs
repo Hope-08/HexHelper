@@ -7,7 +7,7 @@ use hexhelper_capture::{
     cursor_screen_pos, enable_per_monitor_v2, find_lol_window, fingerprint_diff, is_blank_frame,
     is_lol_foreground, layout_path, offer_gate, probe_shop_open, recognize_auto,
     recognize_offer_band, recognized_from_auto, ClientArea, LayoutConfig, PixelRect,
-    RecognizedSlot, XcapFrameCapturer, FINGERPRINT_REUSE_DIFF,
+    RecognizedSlot, ShopGate, XcapFrameCapturer, FINGERPRINT_REUSE_DIFF,
 };
 use hexhelper_core::{equip_perf_cache_key, resolve_hero, ItemDataSource, KnowledgeBundle};
 use hexhelper_lol_api::{
@@ -55,7 +55,7 @@ const SIGNATURE_REUSE_MS: u64 = 10_000;
 const CONFIRM_READS: u8 = 2;
 const HIDE_MISSES: u8 = 3;
 const HIDE_GRACE_MS: u64 = 1500;
-const SHOP_CONFIRM_READS: u8 = 2;
+const SHOP_CONFIRM_READS: u8 = 3;
 const SHOP_HIDE_MISSES: u8 = 2;
 /// 商店探测的轻量轮询间隔；商店打开后和 OCR 退避期间都按该间隔探测，避免显隐延迟。
 const SHOP_POLL_MS: u64 = 120;
@@ -130,7 +130,7 @@ pub(crate) struct ProbeFrame {
 pub(crate) struct CaptureProbe {
     pub(crate) frame: Option<ProbeFrame>,
     pub(crate) client_area: ClientArea,
-    pub(crate) shop_open: bool,
+    pub(crate) shop_gate: ShopGate,
 }
 
 struct WatchState {
@@ -154,6 +154,7 @@ struct WatchState {
     shop_open: bool,
     shop_hits: u8,
     shop_misses: u8,
+    shop_last_gate: Option<ShopGate>,
     item_payload_key: Option<String>,
     tencent_fetch_key: Option<String>,
     tencent_fetch_at: Option<Instant>,
@@ -188,6 +189,7 @@ impl WatchState {
             shop_open: false,
             shop_hits: 0,
             shop_misses: 0,
+            shop_last_gate: None,
             item_payload_key: None,
             tencent_fetch_key: None,
             tencent_fetch_at: None,
@@ -204,20 +206,31 @@ impl WatchState {
         self.shop_open = false;
         self.shop_hits = 0;
         self.shop_misses = 0;
+        self.shop_last_gate = None;
         self.item_payload_key = None;
     }
 
-    /// 连续命中/未命中去抖；返回商店开关状态是否发生变化。
-    fn update_shop_state(&mut self, detected_open: bool) -> bool {
-        if detected_open {
+    /// 连续命中/未命中去抖；连续命中还必须锁定同一处搜索框几何，
+    /// 返回商店开关状态是否发生变化。
+    fn update_shop_state(&mut self, gate: ShopGate) -> bool {
+        if gate.passed {
             self.shop_misses = 0;
-            self.shop_hits = self.shop_hits.saturating_add(1);
+            let same_box = self
+                .shop_last_gate
+                .is_some_and(|previous| gate.matches_same_box(&previous));
+            if same_box {
+                self.shop_hits = self.shop_hits.saturating_add(1);
+            } else {
+                self.shop_hits = 1;
+            }
+            self.shop_last_gate = Some(gate);
             if !self.shop_open && self.shop_hits >= SHOP_CONFIRM_READS {
                 self.shop_open = true;
                 return true;
             }
         } else {
             self.shop_hits = 0;
+            self.shop_last_gate = None;
             self.shop_misses = self.shop_misses.saturating_add(1);
             if self.shop_open && self.shop_misses >= SHOP_HIDE_MISSES {
                 self.shop_open = false;
@@ -492,11 +505,11 @@ pub(crate) fn capture_probe(
     let hwnd = find_lol_window().map_err(|error| error.to_string())?;
     let area = client_area_from_hwnd(hwnd).map_err(|error| error.to_string())?;
 
-    let shop_open = match probe_shop_open(&area) {
-        Ok(gate) => gate.passed,
+    let shop_gate = match probe_shop_open(&area) {
+        Ok(gate) => gate,
         Err(error) => {
             tracing::debug!("商店视觉探测失败: {error}");
-            false
+            ShopGate::rejected()
         }
     };
 
@@ -522,7 +535,7 @@ pub(crate) fn capture_probe(
                                     full_frame: false,
                                 }),
                                 client_area: area,
-                                shop_open,
+                                shop_gate,
                             });
                         }
                         Ok(_) => tracing::debug!("GDI 标题带截到空白帧，回退整窗截屏"),
@@ -541,7 +554,7 @@ pub(crate) fn capture_probe(
         return Ok(CaptureProbe {
             frame: None,
             client_area: area,
-            shop_open,
+            shop_gate,
         });
     }
     let frame = match capture_screen_rect(area.screen_x, area.screen_y, area.width, area.height) {
@@ -568,22 +581,22 @@ pub(crate) fn capture_probe(
     Ok(CaptureProbe {
         frame,
         client_area,
-        shop_open,
+        shop_gate,
     })
 }
 
-fn probe_shop_only() -> Option<(ClientArea, bool)> {
+fn probe_shop_only() -> Option<(ClientArea, ShopGate)> {
     enable_per_monitor_v2().ok()?;
     let hwnd = find_lol_window().ok()?;
     let area = client_area_from_hwnd(hwnd).ok()?;
-    let shop_open = match probe_shop_open(&area) {
-        Ok(gate) => gate.passed,
+    let shop_gate = match probe_shop_open(&area) {
+        Ok(gate) => gate,
         Err(error) => {
             tracing::debug!("商店视觉探测失败: {error}");
-            false
+            ShopGate::rejected()
         }
     };
-    Some((area, shop_open))
+    Some((area, shop_gate))
 }
 
 fn sync_item_hud(
@@ -592,10 +605,10 @@ fn sync_item_hud(
     watch: &mut WatchState,
     bundle: &KnowledgeBundle,
     context: &LiveMatchContext,
-    detected_shop_open: bool,
+    detected_shop_gate: ShopGate,
     client_area: &ClientArea,
 ) {
-    let shop_changed = watch.update_shop_state(detected_shop_open);
+    let shop_changed = watch.update_shop_state(detected_shop_gate);
     if item_hud_preview_active(state) {
         return;
     }
@@ -987,14 +1000,14 @@ async fn run_match_watcher(app: AppHandle) {
             watch.displayed.is_none() && (watch.shop_open || watch.shop_hits > 0);
         if ocr_backoff_active || shop_fast_poll {
             let probed = tokio::task::spawn_blocking(probe_shop_only).await;
-            if let Ok(Some((area, shop_open))) = probed {
+            if let Ok(Some((area, shop_gate))) = probed {
                 sync_item_hud(
                     &app,
                     &state,
                     &mut watch,
                     bundle.as_ref(),
                     context,
-                    shop_open,
+                    shop_gate,
                     &area,
                 );
             }
@@ -1039,7 +1052,7 @@ async fn run_match_watcher(app: AppHandle) {
             &mut watch,
             bundle.as_ref(),
             context,
-            capture.shop_open,
+            capture.shop_gate,
             &capture.client_area,
         );
         if watch.displayed.is_none() && (watch.shop_open || watch.shop_hits > 0) {
@@ -1838,30 +1851,66 @@ mod tests {
     #[test]
     fn shop_detection_debounces_open_and_close_transitions() {
         let mut state = WatchState::new();
-        // 连续两次命中确认打开。
-        assert!(!state.update_shop_state(true));
+        let gate = ShopGate {
+            passed: true,
+            score: 0.95,
+            scale: 1.0,
+            offset_x: 32,
+            offset_y: 14,
+        };
+        let rejected = ShopGate::rejected();
+
+        // 连续三次同一位置的命中确认打开。
+        assert!(!state.update_shop_state(gate));
         assert!(!state.shop_open);
-        assert!(state.update_shop_state(true));
+        assert!(!state.update_shop_state(gate));
+        assert!(!state.shop_open);
+        assert!(state.update_shop_state(gate));
         assert!(state.shop_open);
-        assert!(!state.update_shop_state(true));
+        assert!(!state.update_shop_state(gate));
         assert!(state.shop_open);
 
         // 单次误判不关闭，连续未命中才关闭。
-        assert!(!state.update_shop_state(false));
+        assert!(!state.update_shop_state(rejected));
         assert!(state.shop_open);
-        assert!(state.update_shop_state(false));
+        assert!(state.update_shop_state(rejected));
         assert!(!state.shop_open);
 
+        // 位置或尺度跳变的瞬时命中重新计数，不累计成连续命中。
+        let moved = ShopGate {
+            offset_x: 44,
+            ..gate
+        };
+        assert!(!state.update_shop_state(gate));
+        assert_eq!(state.shop_hits, 1);
+        assert!(!state.update_shop_state(moved));
+        assert_eq!(state.shop_hits, 1);
+        let scaled = ShopGate {
+            scale: 0.90,
+            ..moved
+        };
+        assert!(!state.update_shop_state(scaled));
+        assert_eq!(state.shop_hits, 1);
+        assert!(!state.update_shop_state(scaled));
+        assert!(state.update_shop_state(scaled));
+        assert!(state.shop_open);
+
         // 闪烁后重新计数，避免单帧噪声反复开关。
-        assert!(!state.update_shop_state(true));
-        assert!(!state.update_shop_state(false));
-        assert!(!state.update_shop_state(true));
-        assert!(state.update_shop_state(true));
+        assert!(!state.update_shop_state(rejected));
+        assert!(state.update_shop_state(rejected));
+        assert!(!state.shop_open);
+        assert!(!state.update_shop_state(gate));
+        assert!(!state.update_shop_state(rejected));
+        assert!(!state.update_shop_state(gate));
+        assert!(!state.shop_open);
+        assert!(!state.update_shop_state(gate));
+        assert!(state.update_shop_state(gate));
         assert!(state.shop_open);
 
         state.item_payload_key = Some("patch|seq|hero".to_string());
         state.reset_shop();
         assert!(!state.shop_open);
+        assert!(state.shop_last_gate.is_none());
         assert!(state.item_payload_key.is_none());
     }
 }

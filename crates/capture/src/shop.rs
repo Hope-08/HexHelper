@@ -37,8 +37,12 @@ const TEMPLATE_ORIGIN_Y: u32 = 14;
 
 /// 主模板包含搜索框左缘 + 放大镜 + 占位文字，区分度最高；
 /// 兜底模板只取左缘 + 放大镜（不依赖占位文字），用户输入搜索词时仍能命中。
-const FULL_MIN_SCORE: f32 = 0.60;
-const MAGNIFIER_MIN_SCORE: f32 = 0.68;
+/// 阈值保留足够余量过滤战斗画面里的高亮 UI 误匹配，同时不依赖占位文字状态。
+const FULL_MIN_SCORE: f32 = 0.78;
+const MAGNIFIER_MIN_SCORE: f32 = 0.86;
+/// 同一商店搜索框在连续帧间的尺度/位置允许的微小抖动（归一化窗口 256×41）。
+const SAME_BOX_SCALE_TOLERANCE: f32 = 0.026;
+const SAME_BOX_OFFSET_TOLERANCE: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShopGate {
@@ -50,7 +54,7 @@ pub struct ShopGate {
 }
 
 impl ShopGate {
-    fn rejected() -> Self {
+    pub fn rejected() -> Self {
         Self {
             passed: false,
             score: -1.0,
@@ -58,6 +62,16 @@ impl ShopGate {
             offset_x: 0,
             offset_y: 0,
         }
+    }
+
+    /// 连续命中是否仍锁定同一处搜索框；防止战斗画面里不同位置的
+    /// 瞬时高亮被累计成稳定的“商店已打开”。
+    pub fn matches_same_box(&self, previous: &ShopGate) -> bool {
+        self.passed
+            && previous.passed
+            && (self.scale - previous.scale).abs() <= SAME_BOX_SCALE_TOLERANCE
+            && (self.offset_x - previous.offset_x).abs() <= SAME_BOX_OFFSET_TOLERANCE
+            && (self.offset_y - previous.offset_y).abs() <= SAME_BOX_OFFSET_TOLERANCE
     }
 }
 
@@ -322,12 +336,26 @@ pub fn detect_shop_open(search_window: &RgbaImage) -> ShopGate {
     let gray = canonical_gray(search_window);
     let full = best_match_for_spec(&gray, FULL_TEMPLATE);
     let magnifier = best_match_for_spec(&gray, MAGNIFIER_TEMPLATE);
-    let passed =
-        full.score >= FULL_TEMPLATE.min_score || magnifier.score >= MAGNIFIER_TEMPLATE.min_score;
-    let matched = if magnifier.score > full.score {
-        magnifier
-    } else {
-        full
+    let full_passed = full.score >= FULL_TEMPLATE.min_score;
+    let magnifier_passed = magnifier.score >= MAGNIFIER_TEMPLATE.min_score;
+    let passed = full_passed || magnifier_passed;
+    let matched = match (full_passed, magnifier_passed) {
+        (true, true) => {
+            if magnifier.score > full.score {
+                magnifier
+            } else {
+                full
+            }
+        }
+        (true, false) => full,
+        (false, true) => magnifier,
+        (false, false) => {
+            if magnifier.score > full.score {
+                magnifier
+            } else {
+                full
+            }
+        }
     };
     ShopGate {
         passed,
@@ -439,6 +467,31 @@ mod tests {
         imageops::overlay(&mut canvas, &scaled, 5, 2);
         let gate = detect_shop_open(&canvas);
         assert!(gate.passed, "gate={gate:?}");
+    }
+
+    #[test]
+    fn shop_gate_requires_same_box_geometry() {
+        let base = ShopGate {
+            passed: true,
+            score: 0.95,
+            scale: 1.0,
+            offset_x: 32,
+            offset_y: 14,
+        };
+        assert!(base.matches_same_box(&ShopGate {
+            offset_x: 34,
+            offset_y: 13,
+            ..base
+        }));
+        assert!(!base.matches_same_box(&ShopGate {
+            offset_x: 36,
+            ..base
+        }));
+        assert!(!base.matches_same_box(&ShopGate {
+            scale: 0.95,
+            ..base
+        }));
+        assert!(!ShopGate::rejected().matches_same_box(&base));
     }
 
     #[test]
