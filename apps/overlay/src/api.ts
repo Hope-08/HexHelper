@@ -61,6 +61,7 @@ export const api = {
   minimizeMainWindow: () => call<void>("minimize_main_window"),
   toggleMaximizeMainWindow: () => call<boolean>("toggle_maximize_main_window"),
   hideMainWindow: () => call<void>("hide_main_window"),
+  showMainWindow: () => call<void>("show_main_window"),
 };
 
 export const eventNames = {

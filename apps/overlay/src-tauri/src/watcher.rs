@@ -32,6 +32,8 @@ const DATA_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
 const DATA_RETRY_INTERVAL_SECS: u64 = 5 * 60;
 /// 腾讯全量同步失败后拉长重试间隔，避免反复抓取全部英雄持续触发接口 WAF。
 const TENCENT_RETRY_INTERVAL_SECS: u64 = 3600;
+/// 单个英雄按需补抓失败后的重试冷却，避免卡在永久「同步中」。
+const TENCENT_HERO_RETRY_SECS: u64 = 60;
 const IDLE_POLL_MS: u64 = 1500;
 const HEARTBEAT_POLL_MS: u64 = 300;
 const ACTIVE_POLL_MS: u64 = 220;
@@ -154,11 +156,13 @@ struct WatchState {
     shop_misses: u8,
     item_payload_key: Option<String>,
     tencent_fetch_key: Option<String>,
+    tencent_fetch_at: Option<Instant>,
     icon_hero: Option<String>,
     icons_warmed_patch: Option<String>,
     champ_select_key: Option<String>,
     champ_select_shown: bool,
     champ_select_fetch_key: Option<String>,
+    champ_select_fetch_at: Option<Instant>,
 }
 
 impl WatchState {
@@ -186,11 +190,13 @@ impl WatchState {
             shop_misses: 0,
             item_payload_key: None,
             tencent_fetch_key: None,
+            tencent_fetch_at: None,
             icon_hero: None,
             icons_warmed_patch: None,
             champ_select_key: None,
             champ_select_shown: false,
             champ_select_fetch_key: None,
+            champ_select_fetch_at: None,
         }
     }
 
@@ -244,6 +250,7 @@ impl WatchState {
         self.clear_transient();
         self.reset_shop();
         self.tencent_fetch_key = None;
+        self.tencent_fetch_at = None;
         self.icon_hero = None;
         self.last_level = 0;
         self.was_dead = false;
@@ -279,6 +286,7 @@ fn clear_champ_select(app: &AppHandle, state: &AppState, watch: &mut WatchState)
     watch.champ_select_key = None;
     watch.champ_select_shown = false;
     watch.champ_select_fetch_key = None;
+    watch.champ_select_fetch_at = None;
 }
 
 async fn poll_champ_select(
@@ -336,8 +344,12 @@ async fn poll_champ_select(
         });
         if cache_missing && !state.tencent_syncing.load(Ordering::SeqCst) {
             let attempt_key = format!("{current_id}|{tencent_generation}");
-            if watch.champ_select_fetch_key.as_deref() != Some(&attempt_key) {
+            let retry_due = watch.champ_select_fetch_at.is_none_or(|at| {
+                at.elapsed() >= Duration::from_secs(TENCENT_HERO_RETRY_SECS)
+            });
+            if watch.champ_select_fetch_key.as_deref() != Some(&attempt_key) || retry_due {
                 watch.champ_select_fetch_key = Some(attempt_key);
+                watch.champ_select_fetch_at = Some(Instant::now());
                 let app_clone = app.clone();
                 let state_clone = state.clone();
                 let hero_id = current_id.to_string();
@@ -352,16 +364,30 @@ async fn poll_champ_select(
         }
     }
 
-    let key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        snapshot.queue_id,
-        current_id,
-        snapshot.bench_champions.join(","),
-        item_source_key(source),
-        tencent_generation,
-        bundle.meta.patch,
-        game_mode
-    );
+    let key = if source == ItemDataSource::Tencent {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}",
+            snapshot.queue_id,
+            current_id,
+            snapshot.bench_champions.join(","),
+            item_source_key(source),
+            tencent_generation,
+            bundle.meta.patch,
+            game_mode,
+            state.tencent_error.lock().unwrap().is_some()
+        )
+    } else {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            snapshot.queue_id,
+            current_id,
+            snapshot.bench_champions.join(","),
+            item_source_key(source),
+            tencent_generation,
+            bundle.meta.patch,
+            game_mode
+        )
+    };
     if watch.champ_select_key.as_deref() != Some(&key) {
         if publish_champ_select_hud(app, state, bundle, &snapshot) {
             watch.champ_select_key = Some(key);
@@ -587,15 +613,29 @@ fn sync_item_hud(
         let item_source = *state.item_source.lock().unwrap();
         let item_mode = *state.item_hud_mode.lock().unwrap();
         let tencent_generation = state.tencent_generation.load(Ordering::SeqCst);
-        let base_key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            bundle.meta.patch,
-            bundle.meta.seq,
-            context.hero.as_deref().unwrap_or(""),
-            item_source_key(item_source),
-            item_hud_mode_key(item_mode),
-            tencent_generation
-        );
+        let base_key = if item_source == ItemDataSource::Tencent {
+            let tencent_error_flag = state.tencent_error.lock().unwrap().is_some();
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                bundle.meta.patch,
+                bundle.meta.seq,
+                context.hero.as_deref().unwrap_or(""),
+                item_source_key(item_source),
+                item_hud_mode_key(item_mode),
+                tencent_generation,
+                tencent_error_flag
+            )
+        } else {
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                bundle.meta.patch,
+                bundle.meta.seq,
+                context.hero.as_deref().unwrap_or(""),
+                item_source_key(item_source),
+                item_hud_mode_key(item_mode),
+                tencent_generation
+            )
+        };
         let payload_key = item_hud_payload_key(
             &base_key,
             state.item_hud_preview_seq.load(Ordering::SeqCst),
@@ -810,7 +850,7 @@ async fn run_match_watcher(app: AppHandle) {
             }
         }
 
-        // 装备或海克斯 HUD 选择腾讯国服且缓存缺该英雄时后台按需单抓，失败后同一英雄不每轮重试。
+        // 装备或海克斯 HUD 选择腾讯国服且缓存缺该英雄时后台按需单抓，失败后按冷却重试。
         let wants_tencent = item_source == ItemDataSource::Tencent
             || card_source == ItemDataSource::Tencent;
         if wants_tencent {
@@ -831,8 +871,12 @@ async fn run_match_watcher(app: AppHandle) {
                 });
                 if cache_missing && !state.tencent_syncing.load(Ordering::SeqCst) {
                     let attempt_key = format!("{hero_id}|{tencent_generation}");
-                    if watch.tencent_fetch_key.as_deref() != Some(&attempt_key) {
+                    let retry_due = watch.tencent_fetch_at.is_none_or(|at| {
+                        at.elapsed() >= Duration::from_secs(TENCENT_HERO_RETRY_SECS)
+                    });
+                    if watch.tencent_fetch_key.as_deref() != Some(&attempt_key) || retry_due {
                         watch.tencent_fetch_key = Some(attempt_key);
+                        watch.tencent_fetch_at = Some(Instant::now());
                         let app_clone = app.clone();
                         let state_clone = state.clone();
                         let hero_id_clone = hero_id.clone();

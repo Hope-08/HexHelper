@@ -21,7 +21,7 @@
   2. 只读 Riot 官方局内接口 `https://127.0.0.1:2999/liveclientdata/allgamedata`；
   3. 外部窗口截屏（GDI BitBlt 标题带/整帧及商店搜索栏小区域模板探测，失败时回退 Windows Graphics Capture）与独立透明置顶鼠标穿透悬浮窗（海克斯 HUD 与装备 HUD 均不拦截鼠标、不抢焦点）；
   4. Riot Data Dragon / CommunityDragon 公共静态资源只读 GET（`versions.json` / `zh_CN/item.json` / 装备图标 PNG / 海克斯与物品字典等；图标仅缓存到用户目录 `%APPDATA%\HexHelper\item-icons\`，不修改客户端文件）；
-  5. 腾讯公开静态数据接口只读 GET（`https://mlol.qt.qq.com/go/battle_info/odp_proxy/fuwen_hero_rank?championid=...`，请求头携带 `Referer: https://101.qq.com/`；仅缓存到便携目录 `data/cache/tencent_items.json`，不修改客户端文件）。
+  5. 腾讯公开静态数据接口只读 GET（`https://mlol.qt.qq.com/go/battle_info/odp_proxy/hex_station_*` 系列，请求头携带 `Referer: https://101.qq.com/`；仅缓存到便携目录 `data/cache/tencent_hex_cache.json`，不修改客户端文件）。
 
 ---
 
@@ -45,7 +45,7 @@ HexHelper/
 │   └── capture/                # Windows DPI感知 + GDI/WGC 窗口截屏 + 中心锚点裁剪 + ONNX OCR + 模糊匹配
 ├── apps/
 │   ├── cli/                    # 开发机测试与数据同步 CLI（无需开 LOL 即可全链路验证）
-│   └── overlay/                # Tauri v2 四窗口应用：主控台（980×600 全息对局舞台 + 系统托盘 + 单实例）+ 选人 HUD（340×520，贴靠客户端左侧）+ 局内永久穿透海克斯 HUD（窗口 1080×148，面板 114–147 向上扩展）+ 装备专属 HUD（完整 400×560 / 紧凑 380×440，统一双源与 Data Dragon 原生图标本地缓存）
+│   └── overlay/                # Tauri v2 四窗口应用：主控台（980×600 全息对局舞台 + 系统托盘 + 单实例，首帧渲染后显示）+ 选人 HUD（340×520，按显示器分辨率缩放并贴靠最左侧）+ 局内永久穿透海克斯 HUD（窗口 1080×148，面板 114–147 向上扩展）+ 装备专属 HUD（固定完整 400×560，统一双源与 Data Dragon 原生图标本地缓存）
 ├── scripts/
 │   ├── generate-icons.mjs      # 生成 Tauri 应用图标资源
 │   └── package-portable.ps1    # 组装绿色便携目录 dist/HexHelper-Portable/（内置 det+rec OCR、初始胜率库与存在的腾讯缓存种子，严禁包含 config.local.json / config.json）
@@ -70,11 +70,11 @@ HexHelper/
    - 拉取 `zh_cn/v1/items.json` 保存 `items`（装备 ID → 中文名）与 `item_icons`（装备 ID → CDragon 图标相对路径），并为 `augments` 记录 `icon_path`（优先 `augmentLargeIconPath`），供悬浮窗按需缓存在本地 `data/cache/assets/`；`items` 同时作为腾讯源装备名解析的第一优先级字典；
    - 合并后原子写入本地缓存 `data/cache/knowledge_bundle.json`，并在 `meta.item_ranking_version` 写入榜单口径版本（当前 `ITEM_RANKING_VERSION = 1`）。
 3. **aramhex-data 自动静默更新与容错**：应用启动后及每 6 小时后台静默请求轻量 `latest.json`（~200B），仅当远端版本变化时才增量拉取完整胜率库并原子替换；若本地缓存缺少 `hero_top_items` 或 `meta.item_ranking_version < ITEM_RANKING_VERSION`（旧缓存/旧排序口径），即使 patch/seq 未变化也会触发一次重建同步；网络失败时保留旧缓存不覆盖，且便携包自带初始 `knowledge_bundle.json` 种子确保开箱即用。
-4. **腾讯国服第二装备源（`crates/core/src/data/tencent.rs`）**：
+4. **腾讯国服数据源（旧版 `crates/core/src/data/tencent.rs` 保留兼容解析；现行装备/海克斯/选人统一使用 `crates/core/src/data/tencent_hex.rs` 的 `hex_station_*` 接口与 `data/cache/tencent_hex_cache.json`，见 M5）**：
    - 接口：`https://mlol.qt.qq.com/go/battle_info/odp_proxy/fuwen_hero_rank?championid=<英雄ID>`，请求头 `Referer: https://101.qq.com/`；响应顶层 `{code:0, data:{_fieldValues:{R15318:"<JSON字符串>"}}}`；解析 `R15318` 得到 `dtstatdate`（8 位日期数字转为 `YYYY-MM-DD`）、`itemcore_json`（键 `"1".."10"`，值 `{itemcore:"id&id&id", winrate, showrate}` 万分比）与 `itemone_json`（键 `"1".."20"`，值 `{itemone:"id", winrate, showrate}` 万分比）；兼容嵌入对象/字符串两种形式；`code != 0`、字段缺失、空数据或日期非法视为抓取失败，不覆盖旧缓存。
    - 归一化（核心路线）：按 `showrate` 降序（同值按 `winrate` 降序、原始序号升序）后按无序装备集合去重，保留 `showrate` 最高变体的原始购买顺序；硬过滤 `showrate >= 100bp`（1.00%）；再按 `winrate` 降序、`showrate` 降序、集合 key 升序取最多 5 条（`TENCENT_CORE_TOP_N`）；`showrate < 200bp`（2.00%）标 `low_share`。胜率/占比由万分比转换为 0–1 小数。
    - 归一化（单件装备）：20 件按 `showrate` 降序去重（保留最高 `showrate` 变体）→ 过滤 `showrate >= 100bp` → 按 `winrate` 降序、`showrate` 降序、`item_id` 升序取 Top 10（`TENCENT_ITEM_TOP_N`）；`showrate < 200bp` 标 `low_share`。
-   - 抓取与缓存：并发 5（`TENCENT_FETCH_CONCURRENCY`）、单请求超时 20s；全量同步抓取全部 bundle 英雄，成功英雄合并写入 `data/cache/tencent_items.json`（`schema_version=1`，`data_date` 取成功英雄最新日期，`fetched_at` 为 UTC RFC3339），失败英雄保留旧条目；自动同步（启动/6 小时/失败重试）时若缓存文件仍在 1 小时新鲜窗口内且覆盖全部 bundle 英雄则跳过网络抓取并清除错误态；主控台手动「检查更新」使用 force 强制刷新腾讯源（aramhex 仍只做轻量 `latest.json` 检查）。全部英雄抓取失败（无论本地是否已有旧缓存）视为致命失败：保留旧缓存不覆盖并返回错误，不伪装成“已更新”；仅部分英雄失败只记录消息与日志，不写入全局错误态（避免触发全量重试风暴）；bundle 缺失、全部英雄抓取失败、保存缓存失败写入 `tencent_error` 并 1 小时后重试（避免旧缓存场景下 5 分钟一次的全量抓取持续触发腾讯 WAF），正常每 6 小时刷新；aramhex 自身失败仍 5 分钟后重试。运行时当前英雄缓存缺失触发单英雄按需补抓（同一英雄防重、全量同步中跳过），写入时持锁合并最新缓存，避免并发单抓互相覆盖；单英雄失败不改全局错误态。
+   - 抓取与缓存：并发 5（`TENCENT_FETCH_CONCURRENCY`）、单请求超时 20s；全量同步抓取全部 bundle 英雄，成功英雄合并写入 `data/cache/tencent_items.json`（`schema_version=1`，`data_date` 取成功英雄最新日期，`fetched_at` 为 UTC RFC3339），失败英雄保留旧条目；自动同步（启动/6 小时/失败重试）时若缓存文件仍在 1 小时新鲜窗口内且覆盖全部 bundle 英雄则跳过网络抓取并清除错误态；主控台手动「检查更新」使用 force 强制刷新腾讯源（aramhex 仍只做轻量 `latest.json` 检查）。全部英雄抓取失败（无论本地是否已有旧缓存）视为致命失败：保留旧缓存不覆盖并返回错误，不伪装成“已更新”；仅部分英雄失败只记录消息与日志，不写入全局错误态（避免触发全量重试风暴）；bundle 缺失、全部英雄抓取失败、保存缓存失败写入 `tencent_error` 并 1 小时后重试（避免旧缓存场景下 5 分钟一次的全量抓取持续触发腾讯 WAF），正常每 6 小时刷新；aramhex 自身失败仍 5 分钟后重试。运行时当前英雄缓存缺失触发单英雄按需补抓（同一英雄防重、全量同步中跳过），写入时持锁合并最新缓存，避免并发单抓互相覆盖；单英雄失败写入 `tencent_error` 供 HUD 显示「暂不可用」，按 60 秒冷却重试，成功后清除。
    - 名称解析：优先 `bundle.items`，其次静态兜底表 `2530 歌之权冠 / 3097 岚切 / 3121 末日寒冬`，未知 ID 返回 `#<id>` 不丢弃。
 
 ### 3.2 极速层评分引擎（`crates/core/src/ranker.rs`）
@@ -171,9 +171,9 @@ HexHelper/
 - 支持按分辨率保存覆盖配置 `%APPDATA%\HexHelper\layout\layout_{W}x{H}.json`（首次启动自动迁移便携目录旧的 `data/layout_*.json`），缺失时回退默认比例。
 - **外部截屏与零校准本地 `det + rec` OCR**：已学习布局时仅用 GDI BitBlt 截取覆盖 3/4 槽候选的标题带，失败或空白时回退整帧（GDI 失败再回退 WGC）+ PerMonitorV2 DPI 客户区裁剪；OCR 采用 `ort` 加载 PP-OCRv4 中文检测模型（`ch_PP-OCRv4_det_infer.onnx`）与识别模型（`ch_PP-OCRv4_rec_infer.onnx` + 字典，均随绿色便携包预置），自动定位 3/4 张海克斯卡标题并按分辨率自学习缓存布局，支持三选一与 Maestro Jhin 四选一布局按槽位中心距互相推导、失败槽位 OCR 双极性重试并按知识库匹配度在正反色候选中择优，彻底无需用户手工画红框校准。
 - **局内全自动守望（`watcher.rs`）**：仅在海克斯大乱斗模式（`supports_augments()`）生效；结合前台窗口门控（切屏自动隐藏 HUD）、标题带双极性对比度门禁（以槽位中位亮度为基准兼容银/金/棱彩亮底暗字，拒绝计分板横贯边缘行，过滤普通战斗画面）、任意升级/阵亡/选卡结束后开启短时高频监听窗口 + 全程低成本心跳 + 限频强制 OCR 兜底、3/4 槽布局自动回退、二次确认与选卡界面消失/换组瞬间的只读鼠标坐标推断已选海克斯；支持 21 级、K/DA 集卡、Pentakill 等额外选卡与连续排队选卡。
-- **商店视觉门禁与装备 HUD（`crates/capture/src/shop.rs`、`watcher.rs`、`service.rs`）**：官方接口不提供商店开关，使用外部窗口 GDI 截取商店搜索栏小窗口（按客户区高度缩放、以屏幕中心定位，2560×1440 下约 1036×166），归一化为 256×41 灰度图后对商店独有的「搜索框左缘 + 放大镜 + 占位文字」内嵌模板做多尺度（0.75–1.30）与带偏移归一化互相关匹配，另设「放大镜」兜底模板兼容用户输入搜索词；连续 2 次命中确认打开、连续 2 次未命中确认关闭，替代易受暗色地形/阵亡灰屏/选卡界面影响的亮度启发式；商店打开、首次命中确认及 OCR 退避期间按 120ms 间隔轻量轮询商店区域，保证显隐响应且不被选卡 OCR 退避阻塞；不触发选卡 `AnalysisGate`、不干扰海克斯 HUD。当商店打开或主控台开启「始终显示装备 HUD」时，按当前 `LiveMatchContext.hero` 与当前设置（数据源、尺寸）生成并发布装备 HUD payload；关闭商店（且未始终显示）、切屏、暂停自动识别、离开对局或新对局时隐藏/清空。已移除全部全局快捷键，所有控制集中在主控台「海克斯 HUD + AI 建议」「装备 HUD」「大数据更新」「外观主题」等分区（海克斯 HUD 开关、装备 HUD 开关、始终显示装备 HUD、数据源、尺寸、预览海克斯 HUD、预览装备 HUD、双源对照），托盘仅保留「打开 HexHelper / 彻底退出」。
-  - **双源展示契约**：装备 HUD 一次只展示一个数据源、指标不混用；`aramhex-data` 显示前 5% 高分段核心路线（最多 3 套，games 场次，`games < 3000` 低样本）与单件 Top 10（场次，低样本标记），底栏 `aramhex-data · 前5% · 快照日期`；`腾讯国服` 显示全分段核心路线（最多 5 套，无场次，副指标为出场率 = show_rate，`showrate < 2%` 低占比）与单件 Top 10（出场率、低占比），底栏 `腾讯国服 · 全分段 · 数据日期`；腾讯缓存缺当前英雄时返回「同步中」payload 并后台单抓补全。主控台「双源对照」弹窗读取最近对局英雄（离开对局保留），并排展示两源完整版 payload（两列独立滚动，支持加载/错误/无英雄状态）。海克斯 HUD 保持 aramhex-data 单源。
-  - **尺寸与交互**：完整版基准 `400×560`，首推 + 最多 4 条备选（总最多 5 套）+ 单件 Top 10，仅 3 套时显示切换腾讯源的提示行；紧凑版基准 `380×440`，首推 + 2 条备选（总最多 3 套）+ 单件 Top 10。两模式均按 `clientH / 1080` 缩放并贴齐客户区右侧（顶部 18%，夹紧客户区；超窄屏按宽度收窄），透明安全边距 8px；支持标准/稀疏/低样本/同步中状态与三套主题。主控台「预览装备 HUD」展示当前源、当前尺寸示例数据 3.8 秒，预览期间 watcher 不得因游戏非前台而隐藏；预览结束/被真实数据或隐藏命令取消后，若场景需要则自动恢复真实 payload。只读展示，不解析或控制金币、价格、已购状态，不自动购买。
+- **商店视觉门禁与装备 HUD（`crates/capture/src/shop.rs`、`watcher.rs`、`service.rs`）**：官方接口不提供商店开关，使用外部窗口 GDI 截取商店搜索栏小窗口（按客户区高度缩放、以屏幕中心定位，2560×1440 下约 1036×166），归一化为 256×41 灰度图后对商店独有的「搜索框左缘 + 放大镜 + 占位文字」内嵌模板做多尺度（0.75–1.30）与带偏移归一化互相关匹配，另设「放大镜」兜底模板兼容用户输入搜索词；连续 2 次命中确认打开、连续 2 次未命中确认关闭，替代易受暗色地形/阵亡灰屏/选卡界面影响的亮度启发式；商店打开、首次命中确认及 OCR 退避期间按 120ms 间隔轻量轮询商店区域，保证显隐响应且不被选卡 OCR 退避阻塞；不触发选卡 `AnalysisGate`、不干扰海克斯 HUD。当商店打开时，按当前 `LiveMatchContext.hero` 与当前数据源生成并发布装备 HUD payload；关闭商店、切屏、暂停自动识别、离开对局或新对局时隐藏/清空。常显开关与紧凑尺寸已从界面移除，启动配置归一化为完整版、非常显。已移除全部全局快捷键，所有控制集中在主控台总览三张门户卡片、底部 Dock 与数据对比页（三套 HUD 开关、AI 建议开关、数据源切换、数据对比、更新数据、AI 设置、外观主题与各 HUD 预览），托盘仅保留「打开 HexHelper / 彻底退出」。
+  - **双源展示契约**：装备 HUD 一次只展示一个数据源、指标不混用；`aramhex-data` 显示前 5% 高分段核心路线（最多 3 套，games 场次，`games < 3000` 低样本）与单件 Top 10（场次，低样本标记），底栏 `aramhex-data · 前5% · 快照日期`；`腾讯国服` 显示全分段核心路线（最多 5 套，无场次，副指标为出场率 = show_rate，`showrate < 2%` 低占比）与单件 Top 10（出场率、低占比），底栏 `腾讯国服 · 全分段 · 数据日期`；腾讯缓存缺当前英雄时返回「同步中」payload 并后台单抓补全；单抓失败后按 60 秒冷却重试并写入错误态，payload 标记 `unavailable`，HUD 显示「暂不可用」并提示稍后自动重试或切回 aramhex-data，避免永久卡在同步中。主控台数据对比页读取最近对局英雄（离开对局保留），并排展示两源 payload（支持加载/错误/无英雄状态）。
+  - **尺寸与交互**：界面固定使用完整版基准 `400×560`（`compact` 仅保留为历史配置兼容，启动时归一化为 `full`），首推 + 最多 4 条备选（总最多 5 套，数据不足时自然减少）+ 单件 Top 10，仅 3 套时显示切换腾讯源的提示行。按 `clientH / 1080` 缩放并贴齐客户区右侧（顶部 18%，夹紧客户区；超窄屏按宽度收窄），透明安全边距 8px；支持标准/稀疏/低样本/同步中/暂不可用状态与三套主题。主控台预览按钮展示当前源示例数据 3.8 秒，预览期间 watcher 不得因游戏非前台而隐藏；预览结束/被真实数据或隐藏命令取消后，若场景需要则自动恢复真实 payload。只读展示，不解析或控制金币、价格、已购状态，不自动购买。
 - **模糊匹配**：OCR 输出字符串去除空白/标点后，通过编辑距离与包含度匹配 `knowledge_bundle.json` 中候选集合，输出置信度。
 - **开发机离线回放**：`GameStateSource` 与 `FrameCapturer` 基于 Trait 抽象，支持通过 `hex-cli replay` 从 `fixtures/` 加载本地 PNG + `allgamedata_sample.json`，开发机不开 LOL 即可端到端调试与测试。
 
@@ -212,6 +212,6 @@ HexHelper/
 
 ### M5（进行中）：四窗口统一双源 + 选人 HUD + 全息对局舞台主控台
 - **腾讯国服 `hex_station_*` 统一双源（`crates/core/src/data/tencent_hex.rs`）**：接入 `hex_station_hero_rank`、`hex_hero_augment_performance`、`hex_station_hero_shoes_core`、`hex_station_hero_equip_perf`（免登录只读 GET，原子写缓存且失败保留旧缓存），过滤 `augment_id == "0"` 与非成装散件；三套 HUD 均支持统一在 `aramhex-data` / `腾讯国服` 间切换（配置项新增 `card_source`、`champ_select_hud_enabled`、`champ_select_source`）。
-- **选人 HUD（`champ_select_hud.ts`、`crates/core/src/champ_select.rs`、`hero_icons.rs`）**：仅海克斯大乱斗（`queueId == 2400` / `KIWI`）生效，永久穿透贴靠客户端左侧；展示当前英雄胜率/排名、Top 3 海克斯预告与备选席 Top 5 胜率差（不含重随）。DDragon 英雄头像按中文 `title` 匹配并缓存至 `%APPDATA%\HexHelper\hero-icons\`，缺失时回退单字占位。
+- **选人 HUD（`champ_select_hud.ts`、`crates/core/src/champ_select.rs`、`hero_icons.rs`）**：仅海克斯大乱斗（`queueId == 2400` / `KIWI`）生效，永久穿透，按显示器逻辑高度 / 1080 等比缩放（1080p 1.0，1440p 约 1.33）并贴靠显示器最左缘、纵向居中；展示当前英雄胜率/排名、Top 3 海克斯预告与备选席 Top 5 胜率差（不含重随）；文案统一为「海克斯大乱斗 · 选人 / 英雄推荐」等，全应用字体统一为 `--font-ui` / `--font-num`。DDragon 英雄头像按中文 `title` 匹配并缓存至 `%APPDATA%\HexHelper\hero-icons\`，缺失时回退单字占位。
 - **LCU 三级只读凭据发现（`crates/lol-api/src/lcu.rs`）**：严格保持 GET-only，按 `LeagueClientUx.exe` 启动参数 → `LeagueClientUx.log` → `lockfile` 顺序发现端口与令牌。
-- **主控台全息对局舞台（`980×600`，`control.ts`、`styles.css`、`tauri.conf.json`、`service.rs`）**：顶栏整合 `总览 / 01 选英雄 / 02 海克斯 / 03 出装 / 数据来源` 5 Tab、`AI 设置` 与总开关；中央 16:9 舞台将全部局内 HUD 标为「穿透只读」，点选节点切换底部动态属性栏；`02 海克斯` 幕左侧新增「套路 & 排行」同屏穿透只读侧栏示意预览；`数据来源` Tab 收纳双源切换、双源对比表、缓存路径复制、检查更新与外观主题切换。修复 AI 弹窗内拨动「启用 AI 建议」开关时抢跑保存的问题（改为仅更新草稿，保存时校验）。
+- **主控台全息对局舞台（`980×600`，`control.ts`、`styles.css`、`tauri.conf.json`、`service.rs`）**：三套源计划原画全幅背景 + 三张切角门户卡片（英雄推荐 / 海克斯推荐 / 出装推荐，各带 HUD 开关与预览，海克斯卡片保留 AI 建议开关，卡片高亮随自身开关状态变化）；已删除三个详情页与卡片描述（备选池 Top 5、装备常显/尺寸选择等）。底部胶囊 Dock 依次为 `aramhex-data / 腾讯国服`、`数据对比`、`更新数据`、`AI 设置`、主题圆环；数据对比页收纳双源卡片、对比表、缓存目录与检查更新。标题栏提示文案靠右显示，窗口启动时先隐藏、前端首帧渲染后由 `show_main_window` 命令一次性显示（含前端异常兜底）。AI 设置弹窗移除配置档案与长说明，仅保留启用、协议、推理强度、接口地址、密钥、模型、测试/保存；修复 AI 弹窗内拨动「启用 AI 建议」开关时抢跑保存的问题。

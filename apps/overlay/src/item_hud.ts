@@ -180,14 +180,19 @@ function hydrateIcons(shell: HTMLElement): void {
     });
 }
 
-function renderHeroBuild(row: ItemHudCoreRow | undefined, syncing: boolean): string {
+function renderHeroBuild(
+  row: ItemHudCoreRow | undefined,
+  syncing: boolean,
+  unavailable = false,
+): string {
   if (syncing) {
+    const placeholderText = unavailable ? "暂不可用" : "同步中";
     const placeholders = [0, 1, 2]
       .map(
         () => `
           <div class="ih-hero-item">
             ${renderNativeIcon("lg", "", "–", true)}
-            <span class="ih-hero-item-name is-dim">同步中</span>
+            <span class="ih-hero-item-name is-dim">${placeholderText}</span>
           </div>`,
       )
       .join('<span class="ih-hero-arrow">›</span>');
@@ -310,6 +315,9 @@ function renderAltHint(
   syncing: boolean,
   mode: ItemHudMode,
 ): string {
+  if (payload?.unavailable) {
+    return `<div class="ih-alt-hint">腾讯国服接口暂不可用，稍后自动重试；可切回 aramhex-data</div>`;
+  }
   if (syncing || !payload || mode !== "full" || payload.cores.length >= 5) return "";
   const text =
     payload.source === "aramhex"
@@ -322,10 +330,12 @@ function renderTopCell(
   index: number,
   item: ItemHudTopItem | undefined,
   syncing: boolean,
+  unavailable = false,
 ): string {
   if (syncing) {
     const rank = index + 1;
-    const name = index === 0 ? "装备数据同步中…" : "–";
+    const name =
+      index === 0 ? (unavailable ? "腾讯源暂不可用…" : "装备数据同步中…") : "–";
     return `
       <div class="ih-top-cell is-placeholder">
         <span class="ih-top-rank">${rank}</span>
@@ -377,8 +387,9 @@ function renderHud(
   mode: ItemHudMode,
 ): string {
   const syncing = !payload || payload.syncing;
+  const unavailable = Boolean(payload?.unavailable);
   const heroName = payload?.hero_name || "等待对局";
-  const tag = payload?.tag || (syncing ? "同步中" : "核心推荐");
+  const tag = unavailable ? "暂不可用" : payload?.tag || (syncing ? "同步中" : "核心推荐");
   const cores = payload?.cores ?? [];
   const top10 = payload?.top10 ?? [];
   const heroRow = syncing ? undefined : cores[0];
@@ -393,17 +404,19 @@ function renderHud(
         .join("");
   const topHtml = syncing
     ? Array.from({ length: TOP_ITEM_COUNT }, (_, index) =>
-        renderTopCell(index, undefined, true),
+        renderTopCell(index, undefined, true, unavailable),
       ).join("")
     : top10
         .slice(0, TOP_ITEM_COUNT)
         .map((item, index) => renderTopCell(index, item, false))
         .join("");
-  const topSub = syncing
-    ? "同步中"
-    : payload?.source === "tencent"
-      ? "国服胜率"
-      : "高分段胜率";
+  const topSub = unavailable
+    ? "腾讯源暂不可用"
+    : syncing
+      ? "同步中"
+      : payload?.source === "tencent"
+        ? "国服胜率"
+        : "高分段胜率";
 
   return `
     <div class="ih-artboard mode-${mode}">
@@ -418,7 +431,7 @@ function renderHud(
             <span class="ih-tag">${esc(tag)}</span>
           </header>
 
-          ${renderHeroBuild(heroRow, syncing)}
+          ${renderHeroBuild(heroRow, syncing, unavailable)}
           <div class="ih-alt-list">${altHtml}</div>
           ${renderAltHint(payload, syncing, mode)}
 

@@ -136,18 +136,22 @@ function hydrateIcons(shell: HTMLElement): void {
     });
 }
 
-function renderCurrent(hero: ChampSelectHeroView | null, syncing: boolean): string {
+function renderCurrent(
+  hero: ChampSelectHeroView | null,
+  syncing: boolean,
+  unavailable = false,
+): string {
   if (!hero) {
     return `
       <section class="cs-current cs-current--empty">
-        <div class="cs-current__placeholder">等待选人数据…</div>
+        <div class="cs-current__placeholder">${unavailable ? "数据源暂不可用" : "正在读取选人数据…"}</div>
       </section>
     `;
   }
   const tier = hero.tier.trim();
   const rank = hero.rank > 0 ? `<span class="cs-rank num">#${hero.rank}</span>` : "";
   const wr = syncing ? "--" : pct(hero.win_rate, 1);
-  const games = syncing ? "同步中" : formatCompactGames(hero.games);
+  const games = syncing ? (unavailable ? "暂不可用" : "同步中") : formatCompactGames(hero.games);
   return `
     <section class="cs-current">
       <span class="cs-current__bar" aria-hidden="true"></span>
@@ -168,15 +172,20 @@ function renderCurrent(hero: ChampSelectHeroView | null, syncing: boolean): stri
   `;
 }
 
-function renderAugments(rows: ChampSelectAugmentView[], syncing: boolean): string {
+function renderAugments(
+  rows: ChampSelectAugmentView[],
+  syncing: boolean,
+  unavailable = false,
+): string {
   if (syncing && rows.length === 0) {
+    const label = unavailable ? "暂不可用…" : "同步中…";
     return [0, 1, 2]
       .map(
         (index) => `
           <div class="cs-aug-row is-placeholder">
             <span class="cs-aug-index num">${index + 1}</span>
             <span class="cs-rarity cs-rarity--unknown"></span>
-            <span class="cs-aug-name">同步中…</span>
+            <span class="cs-aug-name">${label}</span>
             <span class="cs-aug-wr num">--</span>
           </div>
         `,
@@ -190,7 +199,7 @@ function renderAugments(rows: ChampSelectAugmentView[], syncing: boolean): strin
     .slice(0, 3)
     .map((row, index) => {
       const subParts: string[] = [];
-      if (row.tier.trim()) subParts.push(`官方 ${row.tier.trim()}`);
+      if (row.tier.trim()) subParts.push(`评级 ${row.tier.trim()}`);
       if (row.lift > 0) subParts.push(`提升 ${signedPct(row.lift)}`);
       if (row.games > 0) subParts.push(formatCompactGames(row.games));
       return `
@@ -208,15 +217,20 @@ function renderAugments(rows: ChampSelectAugmentView[], syncing: boolean): strin
     .join("");
 }
 
-function renderBench(rows: ChampSelectHeroView[], syncing: boolean): string {
+function renderBench(
+  rows: ChampSelectHeroView[],
+  syncing: boolean,
+  unavailable = false,
+): string {
   if (syncing && rows.length === 0) {
+    const label = unavailable ? "暂不可用…" : "同步中…";
     return [0, 1, 2, 3, 4]
       .map(
         (index) => `
           <div class="cs-bench-row is-placeholder">
             <span class="cs-bench-index num">${index + 1}</span>
             <div class="cs-avatar cs-avatar--sm"><span class="cs-avatar__fallback">–</span></div>
-            <div class="cs-bench-main"><span class="cs-bench-name">同步中…</span></div>
+            <div class="cs-bench-main"><span class="cs-bench-name">${label}</span></div>
             <div class="cs-bench-stats num"><span class="cs-bench-wr">--</span></div>
           </div>
         `,
@@ -266,37 +280,40 @@ function footerMeta(payload: ChampSelectHudPayload | null): string {
 
 function renderHud(payload: ChampSelectHudPayload | null, theme: ProjectTheme): string {
   const syncing = Boolean(payload?.syncing);
+  const unavailable = Boolean(payload?.unavailable);
   const current = payload?.current ?? null;
   const bench = payload?.bench ?? [];
   const augments = payload?.augment_previews ?? [];
+  const heading = unavailable ? "数据源暂不可用" : syncing ? "数据同步中" : "英雄推荐";
+  const syncTag = unavailable ? "暂不可用" : "同步中";
   return `
     <div class="cs-frame">
       <div class="cs-panel">
         <div class="cs-top-beam" aria-hidden="true"></div>
         <header class="cs-header">
           <div class="cs-header-title">
-            <span class="cs-eyebrow">海克斯大乱斗 · 选人分析</span>
-            <span class="cs-heading">${syncing ? "数据同步中" : "阵容速览"}</span>
+            <span class="cs-eyebrow">海克斯大乱斗 · 选人</span>
+            <span class="cs-heading">${heading}</span>
           </div>
-          ${syncing ? '<span class="cs-sync-tag num">同步中</span>' : ""}
+          ${syncing ? `<span class="cs-sync-tag num">${syncTag}</span>` : ""}
         </header>
 
-        ${renderCurrent(current, syncing)}
+        ${renderCurrent(current, syncing, unavailable)}
 
-        <section class="cs-section cs-aug-section" aria-label="高胜率海克斯预告">
+        <section class="cs-section cs-aug-section" aria-label="海克斯预告">
           <div class="cs-section-head">
-            <h2 class="cs-section-title">高胜率海克斯预告</h2>
-            <span class="cs-section-sub num">TOP 3</span>
+            <h2 class="cs-section-title">海克斯预告</h2>
+            <span class="cs-section-sub num">Top 3</span>
           </div>
-          <div class="cs-aug-list">${renderAugments(augments, syncing)}</div>
+          <div class="cs-aug-list">${renderAugments(augments, syncing, unavailable)}</div>
         </section>
 
-        <section class="cs-section cs-bench-section" aria-label="备选席">
+        <section class="cs-section cs-bench-section" aria-label="备选英雄">
           <div class="cs-section-head">
-            <h2 class="cs-section-title">备选席</h2>
-            <span class="cs-section-sub num">TOP 5 · 相对当前英雄</span>
+            <h2 class="cs-section-title">备选英雄</h2>
+            <span class="cs-section-sub num">Top 5 · 对比当前英雄</span>
           </div>
-          <div class="cs-bench-list">${renderBench(bench, syncing)}</div>
+          <div class="cs-bench-list">${renderBench(bench, syncing, unavailable)}</div>
         </section>
 
         <footer class="cs-footer">

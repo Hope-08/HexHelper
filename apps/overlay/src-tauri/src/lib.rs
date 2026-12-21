@@ -39,6 +39,19 @@ pub fn run() {
             service::init_item_hud_window(app.handle());
             service::init_champ_select_hud_window(app.handle());
             service::apply_main_window_scale(app.handle());
+            if let Some(main_win) = app.get_webview_window("main") {
+                // 主窗由前端首帧渲染完成后主动显示；兜底防止前端异常时窗口一直隐藏。
+                std::thread::spawn(move || {
+                    for _ in 0..30 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        if main_win.is_visible().unwrap_or(false) {
+                            return;
+                        }
+                    }
+                    let _ = main_win.show();
+                    let _ = main_win.unminimize();
+                });
+            }
             let icon_state = app.state::<AppState>().inner().clone();
             let preview_source = *icon_state.item_source.lock().unwrap();
             let preview_mode = *icon_state.item_hud_mode.lock().unwrap();
@@ -162,6 +175,7 @@ pub fn run() {
             commands::minimize_main_window,
             commands::toggle_maximize_main_window,
             commands::hide_main_window,
+            commands::show_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("启动 HexHelper 失败");

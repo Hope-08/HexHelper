@@ -740,6 +740,7 @@ pub fn build_item_hud_payload_for_source_with_completed(
                     mode,
                     tag: "同步中".to_string(),
                     syncing: true,
+                    unavailable: false,
                     cores: Vec::new(),
                     top10: Vec::new(),
                 });
@@ -823,6 +824,7 @@ pub fn build_item_hud_payload_for_source_with_completed(
                 mode,
                 tag: "核心推荐".to_string(),
                 syncing: false,
+                unavailable: false,
                 cores,
                 top10,
             })
@@ -842,6 +844,7 @@ pub fn build_item_hud_payload_for_source_with_completed(
                     mode,
                     tag: "同步中".to_string(),
                     syncing: true,
+                    unavailable: false,
                     cores: Vec::new(),
                     top10: Vec::new(),
                 });
@@ -931,6 +934,7 @@ pub fn build_item_hud_payload_for_source_with_completed(
                 mode,
                 tag: "核心推荐".to_string(),
                 syncing: false,
+                unavailable: false,
                 cores,
                 top10,
             })
@@ -951,14 +955,21 @@ pub fn build_item_hud_payload(
     let mode = *state.item_hud_mode.lock().unwrap();
     let cache = state.current_tencent_cache();
     let completed = state.item_icons.completed_item_ids();
-    build_item_hud_payload_for_source_with_completed(
+    let mut payload = build_item_hud_payload_for_source_with_completed(
         bundle,
         cache.as_deref(),
         hero_query,
         source,
         mode,
         &completed,
-    )
+    )?;
+    if source == ItemDataSource::Tencent
+        && payload.syncing
+        && state.tencent_error.lock().unwrap().is_some()
+    {
+        payload.unavailable = true;
+    }
+    Some(payload)
 }
 
 pub fn build_item_comparison_view(
@@ -1232,6 +1243,7 @@ pub fn preview_item_hud_payload(source: ItemDataSource, mode: ItemHudMode) -> It
         mode,
         tag: "核心推荐".to_string(),
         syncing: false,
+        unavailable: false,
         cores,
         top10,
     }
@@ -1274,43 +1286,32 @@ pub fn init_champ_select_hud_window(app: &AppHandle) {
     }
 }
 
-/// 选人 HUD 几何纯函数：基准 340×520，按 LOL 客户端高度等比缩放并贴靠其左侧外缘；
-/// 左侧屏幕空间不足时自动回退到客户端右侧外缘，纵向相对客户端居中并夹紧在显示器内。
+/// 选人 HUD 几何纯函数：基准 340×520 画板，跟随屏幕分辨率主控台比例等比放大
+/// （1080p 为 1.0，1440p 约 1.33，4K 约 2.0），贴靠显示器最左缘并在显示器内纵向居中。
 pub fn compute_champ_select_hud_geometry(
-    client: WindowRect,
     monitor: WindowRect,
     dpi_scale: f64,
 ) -> (u32, u32, i32, i32, f64) {
-    let client_height = client.height.max(1) as f64;
-    let mut scale = (client_height / 1080.0).max(0.45);
-    let max_scale_h = monitor.height.max(1) as f64 / CHAMP_SELECT_HUD_BASE_HEIGHT;
-    let max_scale_w = monitor.width.max(1) as f64 / CHAMP_SELECT_HUD_BASE_WIDTH;
-    let max_scale = max_scale_h.min(max_scale_w);
-    if scale > max_scale {
-        scale = max_scale;
-    }
-    let phys_w = (CHAMP_SELECT_HUD_BASE_WIDTH * scale).round().max(1.0) as u32;
-    let phys_h = (CHAMP_SELECT_HUD_BASE_HEIGHT * scale).round().max(1.0) as u32;
-    let monitor_right = monitor.x + monitor.width as i32;
-    let monitor_bottom = monitor.y + monitor.height as i32;
-
-    let left_x = client.x - phys_w as i32;
-    let x = if left_x >= monitor.x {
-        left_x
-    } else {
-        let right_x = client.x + client.width as i32;
-        right_x
-            .min(monitor_right - phys_w as i32)
-            .max(monitor.x)
-    };
-    let centered_y = client.y + (client.height as i32 - phys_h as i32) / 2;
-    let max_y = (monitor_bottom - phys_h as i32).max(monitor.y);
-    let y = centered_y.clamp(monitor.y, max_y);
     let safe_dpi = if dpi_scale.is_finite() && dpi_scale > 0.1 {
         dpi_scale
     } else {
         1.0
     };
+    let monitor_logical_h = monitor.height.max(1) as f64 / safe_dpi;
+    let monitor_scale = (monitor_logical_h / 1080.0).max(1.0);
+    let max_scale_h =
+        monitor.height.max(1) as f64 / (CHAMP_SELECT_HUD_BASE_HEIGHT * safe_dpi);
+    let max_scale_w =
+        monitor.width.max(1) as f64 / (CHAMP_SELECT_HUD_BASE_WIDTH * safe_dpi);
+    let scale = monitor_scale.min(max_scale_h).min(max_scale_w);
+    let phys_w = (CHAMP_SELECT_HUD_BASE_WIDTH * scale * safe_dpi).round().max(1.0) as u32;
+    let phys_h = (CHAMP_SELECT_HUD_BASE_HEIGHT * scale * safe_dpi).round().max(1.0) as u32;
+    let monitor_bottom = monitor.y + monitor.height as i32;
+
+    let x = monitor.x;
+    let centered_y = monitor.y + (monitor.height as i32 - phys_h as i32) / 2;
+    let max_y = (monitor_bottom - phys_h as i32).max(monitor.y);
+    let y = centered_y.clamp(monitor.y, max_y);
     let css_scale = (phys_w as f64 / safe_dpi) / CHAMP_SELECT_HUD_BASE_WIDTH;
     (phys_w, phys_h, x, y, css_scale)
 }
@@ -1348,7 +1349,7 @@ fn current_champ_select_geometry(app: &AppHandle) -> Option<(u32, u32, i32, i32,
     let client = find_lcu_client_window_rect()?;
     let monitor = monitor_rect_for_client(app, client)?;
     let dpi = window.scale_factor().unwrap_or(1.0);
-    Some(compute_champ_select_hud_geometry(client, monitor, dpi))
+    Some(compute_champ_select_hud_geometry(monitor, dpi))
 }
 
 pub fn position_champ_select_hud(app: &AppHandle) -> bool {
@@ -1382,16 +1383,8 @@ pub fn position_champ_select_preview(app: &AppHandle) -> f64 {
         width: monitor.size().width,
         height: monitor.size().height,
     };
-    let client_width = ((monitor_rect.width as f64) * 0.66).round().max(640.0) as u32;
-    let client_height = ((monitor_rect.height as f64) * 0.66).round().max(360.0) as u32;
-    let client = WindowRect {
-        x: monitor_rect.x + (monitor_rect.width as i32 - client_width as i32) / 2,
-        y: monitor_rect.y + (monitor_rect.height as i32 - client_height as i32) / 2,
-        width: client_width,
-        height: client_height,
-    };
     let (phys_w, phys_h, x, y, css_scale) =
-        compute_champ_select_hud_geometry(client, monitor_rect, dpi);
+        compute_champ_select_hud_geometry(monitor_rect, dpi);
     apply_hud_geometry(&window, phys_w, phys_h, x, y, true);
     css_scale
 }
@@ -1516,6 +1509,7 @@ pub fn build_champ_select_hud_payload_for_source(
                 band_label,
                 data_date: snapshot_date(bundle.meta.snapshot_at.as_deref()),
                 syncing: false,
+                unavailable: false,
                 preview,
                 current: Some(map_hero(&score.current)),
                 bench: score.bench.iter().map(map_hero).collect(),
@@ -1547,6 +1541,7 @@ pub fn build_champ_select_hud_payload_for_source(
                     band_label,
                     data_date: String::new(),
                     syncing: true,
+                    unavailable: false,
                     preview,
                     current: Some(ChampSelectHeroView {
                         champion_id: current_id.to_string(),
@@ -1583,6 +1578,7 @@ pub fn build_champ_select_hud_payload_for_source(
                     band_label: band_label.clone(),
                     data_date: data_date.clone(),
                     syncing,
+                    unavailable: false,
                     preview,
                     current: current_view,
                     bench: Vec::new(),
@@ -1648,6 +1644,7 @@ pub fn build_champ_select_hud_payload_for_source(
                 band_label,
                 data_date,
                 syncing: false,
+                unavailable: false,
                 preview,
                 current: Some(tencent_hero_view(bundle, ranks, &score.current)),
                 bench: score
@@ -1696,13 +1693,20 @@ pub fn build_champ_select_hud_payload(
 ) -> Option<ChampSelectHudPayload> {
     let source = *state.champ_select_source.lock().unwrap();
     let cache = state.current_tencent_cache();
-    build_champ_select_hud_payload_for_source(
+    let mut payload = build_champ_select_hud_payload_for_source(
         bundle,
         cache.as_deref(),
         snapshot,
         source,
         false,
-    )
+    )?;
+    if source == ItemDataSource::Tencent
+        && payload.syncing
+        && state.tencent_error.lock().unwrap().is_some()
+    {
+        payload.unavailable = true;
+    }
+    Some(payload)
 }
 
 pub fn preview_champ_select_hud_payload(source: ItemDataSource) -> ChampSelectHudPayload {
@@ -1808,6 +1812,7 @@ pub fn preview_champ_select_hud_payload(source: ItemDataSource) -> ChampSelectHu
         band_label: band_label.to_string(),
         data_date: "预览".to_string(),
         syncing: false,
+        unavailable: false,
         preview: true,
         current: Some(current),
         bench,
@@ -2288,6 +2293,9 @@ pub async fn fetch_single_tencent_hero(
         .lock()
         .unwrap()
         .remove(hero_id);
+    if let Err(message) = &result {
+        update_tencent_error(app, state, Some(message.clone()));
+    }
     result
 }
 
@@ -4385,48 +4393,38 @@ mod tests {
     }
 
     #[test]
-    fn computes_champ_select_hud_geometry_left_edge_right_fallback_and_clamping() {
+    fn computes_champ_select_hud_geometry_left_edge_and_clamping() {
         let monitor = WindowRect { x: 0, y: 0, width: 1920, height: 1080 };
-        let client = WindowRect { x: 400, y: 100, width: 1280, height: 720 };
 
-        // 1080p 客户端高度 720：按高度等比缩放并贴靠左缘，纵向居中。
-        let (w, h, x, y, scale) = compute_champ_select_hud_geometry(client, monitor, 1.0);
-        assert_eq!((w, h, x, y), (227, 347, 173, 286));
-        assert!((scale - 227.0 / 340.0).abs() < 1e-6);
-
-        // 左侧空间不足时回退到客户端右侧外缘。
-        let near_left = WindowRect { x: 100, y: 100, width: 1280, height: 720 };
-        let (w, h, x, y, _) = compute_champ_select_hud_geometry(near_left, monitor, 1.0);
-        assert_eq!((w, h, x, y), (227, 347, 1380, 286));
-
-        // 高 DPI 下窗口物理尺寸不变，CSS 缩放按 DPI 换算。
-        let (_, _, _, _, scale_125) =
-            compute_champ_select_hud_geometry(client, monitor, 1.25);
-        assert!((scale_125 - (227.0 / 1.25 / 340.0)).abs() < 1e-6);
-
-        // 1080p 客户端：基准 340×520 原尺寸。
-        let full_client = WindowRect { x: 600, y: 0, width: 1600, height: 1080 };
-        let (w, h, x, y, scale) =
-            compute_champ_select_hud_geometry(full_client, monitor, 1.0);
-        assert_eq!((w, h, x, y), (340, 520, 260, 280));
+        // 1080p 屏幕：基准 340×520，贴靠显示器最左缘，纵向在显示器内居中。
+        let (w, h, x, y, scale) = compute_champ_select_hud_geometry(monitor, 1.0);
+        assert_eq!((w, h, x, y), (340, 520, 0, 280));
         assert!((scale - 1.0).abs() < 1e-6);
 
-        // 小客户端不低于 0.45 最小缩放。
-        let tiny = WindowRect { x: 400, y: 0, width: 800, height: 480 };
-        let (w, h, _, _, _) = compute_champ_select_hud_geometry(tiny, monitor, 1.0);
-        assert_eq!((w, h), (153, 234));
+        // 1440p 屏幕跟随主控台比例放大到 1.33 倍，仍贴靠最左缘。
+        let qhd_monitor = WindowRect { x: 0, y: 0, width: 2560, height: 1440 };
+        let (w, h, x, y, scale) = compute_champ_select_hud_geometry(qhd_monitor, 1.0);
+        assert_eq!((w, h, x, y), (453, 693, 0, 373));
+        assert!((scale - (453.0 / 340.0)).abs() < 1e-6);
+
+        // 高 DPI 下按 DPI 换算物理尺寸。
+        let (w, h, x, y, scale_125) = compute_champ_select_hud_geometry(monitor, 1.25);
+        assert_eq!((w, h, x, y), (425, 650, 0, 215));
+        assert!((scale_125 - 1.0).abs() < 1e-6);
+
+        // 负坐标显示器（副屏在左侧）同样贴靠该显示器最左缘。
+        let left_monitor = WindowRect { x: -1920, y: 0, width: 1920, height: 1080 };
+        let (w, h, x, y, _) = compute_champ_select_hud_geometry(left_monitor, 1.0);
+        assert_eq!((w, h, x, y), (340, 520, -1920, 280));
 
         // 窄显示器上按显示器宽高夹紧缩放，且窗口始终留在显示器内。
         let narrow_monitor = WindowRect { x: 0, y: 0, width: 300, height: 1080 };
-        let narrow_client = WindowRect { x: 0, y: 0, width: 300, height: 1080 };
-        let (w, h, x, y, _) =
-            compute_champ_select_hud_geometry(narrow_client, narrow_monitor, 1.0);
+        let (w, h, x, y, _) = compute_champ_select_hud_geometry(narrow_monitor, 1.0);
         assert_eq!((w, h, x, y), (300, 459, 0, 310));
 
         // 非正 DPI 回退 1.0。
-        let (_, _, _, _, invalid_dpi) =
-            compute_champ_select_hud_geometry(client, monitor, 0.0);
-        assert!((invalid_dpi - 227.0 / 340.0).abs() < 1e-6);
+        let (_, _, _, _, invalid_dpi) = compute_champ_select_hud_geometry(monitor, 0.0);
+        assert!((invalid_dpi - 1.0).abs() < 1e-6);
     }
 
     fn champ_select_test_bundle() -> KnowledgeBundle {

@@ -184,6 +184,7 @@ pub struct ItemHudPayload {
     pub mode: ItemHudMode,
     pub tag: String,
     pub syncing: bool,
+    pub unavailable: bool,
     pub cores: Vec<ItemHudCoreRow>,
     pub top10: Vec<ItemHudTopItem>,
 }
@@ -233,6 +234,7 @@ pub struct ChampSelectHudPayload {
     pub band_label: String,
     pub data_date: String,
     pub syncing: bool,
+    pub unavailable: bool,
     pub preview: bool,
     pub current: Option<ChampSelectHeroView>,
     pub bench: Vec<ChampSelectHeroView>,

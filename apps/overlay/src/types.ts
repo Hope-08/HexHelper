@@ -142,6 +142,7 @@ export interface ItemHudPayload {
   mode: ItemHudMode;
   tag: string;
   syncing: boolean;
+  unavailable: boolean;
   cores: ItemHudCoreRow[];
   top10: ItemHudTopItem[];
 }
@@ -180,6 +181,7 @@ export interface ChampSelectHudPayload {
   band_label: string;
   data_date: string;
   syncing: boolean;
+  unavailable: boolean;
   preview: boolean;
   current: ChampSelectHeroView | null;
   bench: ChampSelectHeroView[];

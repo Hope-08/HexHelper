@@ -405,6 +405,11 @@ pub fn hide_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn show_main_window(app: AppHandle) {
+    service::show_main_window(&app);
+}
+
+#[tauri::command]
 pub async fn list_models(
     state: State<'_, AppState>,
     request: ListModelsRequest,
