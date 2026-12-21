@@ -2294,7 +2294,14 @@ pub async fn fetch_single_tencent_hero(
         .unwrap()
         .remove(hero_id);
     if let Err(message) = &result {
-        update_tencent_error(app, state, Some(message.clone()));
+        let has_usable_cache = state
+            .current_tencent_cache()
+            .is_some_and(|cache| !cache.hero_ranks.heroes.is_empty());
+        if has_usable_cache {
+            tracing::warn!("腾讯单英雄按需补抓失败（保留现有全局缓存状态）：{message}");
+        } else {
+            update_tencent_error(app, state, Some(message.clone()));
+        }
     }
     result
 }

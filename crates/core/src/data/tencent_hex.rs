@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -230,7 +231,9 @@ fn parse_field_values_inner(body: &str, context: &str) -> Result<Value, DataErro
         Value::String(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                return Err(DataError::Invalid(format!("{context} 的内嵌 JSON 为空")));
+                return Err(DataError::Invalid(format!(
+                    "{context} 接口返回空数据（可能当前补丁版本尚未同步）"
+                )));
             }
             serde_json::from_str::<Value>(trimmed).map_err(|source| DataError::Json {
                 context: format!("{context} 内嵌 JSON"),
@@ -658,6 +661,14 @@ fn build_tencent_hex_client() -> Result<reqwest::Client, DataError> {
         })
 }
 
+fn shared_tencent_hex_client() -> Result<&'static reqwest::Client, DataError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_tencent_hex_client().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|message| DataError::Invalid(message.clone()))
+}
+
 async fn fetch_hex_station_json(
     client: &reqwest::Client,
     base_url: &str,
@@ -752,17 +763,17 @@ async fn fetch_hero_equip_perf_with_client(
 pub async fn fetch_hex_station_hero_rank(
     patch_version: &str,
 ) -> Result<TencentHexHeroRanks, DataError> {
-    let client = build_tencent_hex_client()?;
-    fetch_hero_rank_with_client(&client, TENCENT_HEX_API_BASE, patch_version).await
+    let client = shared_tencent_hex_client()?;
+    fetch_hero_rank_with_client(client, TENCENT_HEX_API_BASE, patch_version).await
 }
 
 pub async fn fetch_hex_station_hero_augment_performance(
     champion_id: &str,
     patch_version: &str,
 ) -> Result<TencentHexHeroAugmentPerf, DataError> {
-    let client = build_tencent_hex_client()?;
+    let client = shared_tencent_hex_client()?;
     fetch_hero_augment_performance_with_client(
-        &client,
+        client,
         TENCENT_HEX_API_BASE,
         champion_id,
         patch_version,
@@ -774,9 +785,9 @@ pub async fn fetch_hex_station_hero_shoes_core(
     champion_id: &str,
     patch_version: &str,
 ) -> Result<TencentHexHeroShoesCore, DataError> {
-    let client = build_tencent_hex_client()?;
+    let client = shared_tencent_hex_client()?;
     fetch_hero_shoes_core_with_client(
-        &client,
+        client,
         TENCENT_HEX_API_BASE,
         champion_id,
         patch_version,
@@ -789,9 +800,9 @@ pub async fn fetch_hex_station_hero_equip_perf(
     item_type: u8,
     patch_version: &str,
 ) -> Result<TencentHexHeroEquipPerf, DataError> {
-    let client = build_tencent_hex_client()?;
+    let client = shared_tencent_hex_client()?;
     fetch_hero_equip_perf_with_client(
-        &client,
+        client,
         TENCENT_HEX_API_BASE,
         champion_id,
         item_type,
